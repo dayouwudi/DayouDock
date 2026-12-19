@@ -394,6 +394,9 @@ internal sealed class OwnDesktop : IDisposable
         if (_hook == 0 && _windows.Count > 0)
             _hook = Win32.SetWinEventHook(Win32.EVENT_SYSTEM_FOREGROUND, Win32.EVENT_SYSTEM_FOREGROUND, 0, _hookProc, 0, 0, Win32.WINEVENT_OUTOFCONTEXT);
         DesktopSettings desktop = _config.Desktop;
+        // A picture that cannot be found is not an error every time: the desktop shows the plain background colour then.
+        if (desktop.Wallpaper == DesktopWallpaper.Picture && !string.IsNullOrEmpty(desktop.Path) && !File.Exists(desktop.Path))
+            Log.Warn($"own desktop: the picture {desktop.Path} is not there; the desktop shows the plain background colour until another one is chosen");
         Log.Info($"own desktop: {_windows.Count} window(s) asked for, {(desktop.Wallpaper == DesktopWallpaper.Picture ? $"picture {desktop.Path} fitted {desktop.Fit}" : "the Windows wallpaper")}");
     }
 

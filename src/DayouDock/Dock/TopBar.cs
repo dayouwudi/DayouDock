@@ -332,7 +332,7 @@ internal sealed class TopBar : IDisposable
         {
             case WM.TIMER when wParam == TimerMinute:
                 Draw();
-                if (!_fullscreen) ArmMinuteTimer();
+                ArmMinuteTimer();   // also while a full-screen app hides the bar: the clock goes on when it is back
                 return 0;
             case WM.LBUTTONUP:
                 Point p = LayeredWindow.MousePoint(lParam);
