@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using DayouDock.Dock;
 using DayouDock.Native;
+using DayouDock.Platform;
 
 namespace DayouDock;
 
@@ -41,7 +42,7 @@ internal static class Diagnostics
     /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the add-apps sheet)
     /// more (open the more-apps sheet)  zorder (print the visible top-level windows, front first).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
-    /// plus pwheel:delta. Coordinates are window pixels.
+    /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
     /// </summary>
     public static int Poke(string[] actions)
     {
@@ -95,6 +96,14 @@ internal static class Diagnostics
                 nint sheet = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Picker");
                 if (sheet == 0) return Fail("the add-apps sheet is not open.");
                 PostMouse(sheet, verb[1..], x, y, lParam);
+                continue;
+            }
+            if (verb is "dclick" or "drclick")
+            {
+                // A click on our own desktop (which must be showing), in screen coordinates.
+                nint desktop = Win32.FindWindowW(DesktopWindow.ClassName, null);
+                if (desktop == 0) return Fail("our own desktop is not showing.");
+                PostMouse(desktop, verb[1..], x, y, lParam);
                 continue;
             }
             switch (verb)

@@ -48,22 +48,32 @@ internal static class Wallpaper
 
     public static Info Query(nint monitorHint)
     {
-        var api = Api;
-        uint count = api.GetMonitorDevicePathCount();
-        string id = string.Empty;
-        RECT rect = default;
-        for (uint i = 0; i < count; i++)
+        Info? chosen = null;
+        foreach (Info info in QueryAll())
         {
-            string candidate = api.GetMonitorDevicePathAt(i);
-            api.GetMonitorRECT(candidate, out RECT r);
-            if (i == 0 || (monitorHint != 0 && Contains(r, monitorHint))) { id = candidate; rect = r; }
+            // The monitor the hint window is on wins; without one (or without a match) it is the first.
+            if (chosen is null || (monitorHint != 0 && Contains(info.Monitor, monitorHint))) chosen = info;
         }
-        string path = api.GetWallpaper(id);
+        return chosen ?? new Info("", default, null, PosFill, Color.Black, false);
+    }
+
+    /// <summary>Every monitor with the wallpaper Windows shows on it: our own desktop has one window per monitor.</summary>
+    public static List<Info> QueryAll()
+    {
+        var api = Api;
         int position = api.GetPosition();
         uint cr = api.GetBackgroundColor();
         var background = Color.FromArgb(255, (int)(cr & 0xFF), (int)((cr >> 8) & 0xFF), (int)((cr >> 16) & 0xFF));
         bool slideshow = api.GetStatus() != 0;
-        return new Info(id, rect, string.IsNullOrEmpty(path) ? null : path, position, background, slideshow);
+        var result = new List<Info>();
+        for (uint i = 0, count = api.GetMonitorDevicePathCount(); i < count; i++)
+        {
+            string id = api.GetMonitorDevicePathAt(i);
+            api.GetMonitorRECT(id, out RECT rect);
+            string path = api.GetWallpaper(id);
+            result.Add(new Info(id, rect, string.IsNullOrEmpty(path) ? null : path, position, background, slideshow));
+        }
+        return result;
     }
 
     private static bool Contains(RECT r, nint hwnd) => hwnd != 0 && Win32.GetWindowRect(hwnd, out RECT w) && r.Left <= w.Left && w.Right <= r.Right;

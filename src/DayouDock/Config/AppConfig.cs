@@ -10,6 +10,22 @@ public enum ShowMode { SmartHide, Always, AutoHide }
 /// <summary>Where a kept app lives: on the dock itself, or inside the "more apps" sheet.</summary>
 public enum AppGroup { Dock, More }
 
+/// <summary>What our own desktop shows: the wallpaper Windows uses, or a picture chosen here.</summary>
+public enum DesktopWallpaper { Windows, Picture }
+
+/// <summary>How a picture is fitted to the monitor. The values are those of the Windows wallpaper positions.</summary>
+public enum WallpaperFit { Center = 0, Stretch = 2, Fit = 3, Fill = 4 }
+
+public sealed class DesktopSettings
+{
+    /// <summary>Our own desktop covers the Windows one, its icons included. Off: the Windows desktop as it is.</summary>
+    public bool Enabled { get; set; } = true;
+    public DesktopWallpaper Wallpaper { get; set; } = DesktopWallpaper.Windows;
+    /// <summary>The picture shown when <see cref="Wallpaper"/> is Picture.</summary>
+    public string? Path { get; set; }
+    public WallpaperFit Fit { get; set; } = WallpaperFit.Fill;
+}
+
 public sealed class PinnedItem
 {
     /// <summary>Path, shortcut, URL, or shell parsing name (shell:…, ms-settings:…) to launch.</summary>
@@ -35,6 +51,7 @@ public sealed partial class AppConfig
     public bool StartWithWindows { get; set; }
     public bool FirstRunDone { get; set; }
     public List<PinnedItem> Pinned { get; set; } = new();
+    public DesktopSettings Desktop { get; set; } = new();
 
     public static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DayouDock");
     public static string ConfigPath => Path.Combine(DataDirectory, "config.json");

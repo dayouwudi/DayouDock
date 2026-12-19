@@ -13,6 +13,20 @@ using DayouDock.Rendering;
 
 namespace DayouDock.Dock;
 
+/// <summary>What a menu of DayouDock can ask for. Menus give the number back; <see cref="DockApp.RunCommand"/> carries it out.</summary>
+internal enum Cmd : uint
+{
+    ShowDock = 1, AddApp, AddFolder, Exit,
+    EdgeBottom, EdgeLeft, EdgeRight,
+    ModeSmart, ModeAlways, ModeAuto,
+    SizeSmall, SizeMedium, SizeLarge,
+    MagOff, MagSmall, MagMedium, MagLarge,
+    AutoStart, ItemOpen, ItemNew, ItemCloseWindow, ItemPin, ItemUnpin, ItemShowInFolder, AddFile,
+    MoreOpen, ItemToMore, ItemPinToMore,
+    DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
+    DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
+}
+
 /// <summary>
 /// The dock itself: one layered window, a baked glass plate, and icons that are redrawn only while
 /// something animates. Every state change is driven by a message (mouse, shell event, setting), so an
@@ -37,17 +51,6 @@ internal sealed class DockApp : IDisposable
     private const int WM_CLOSE = 0x0010;
 
     private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, LaunchBase = 1000 }
-
-    private enum Cmd : uint
-    {
-        ShowDock = 1, AddApp, AddFolder, Exit,
-        EdgeBottom, EdgeLeft, EdgeRight,
-        ModeSmart, ModeAlways, ModeAuto,
-        SizeSmall, SizeMedium, SizeLarge,
-        MagOff, MagSmall, MagMedium, MagLarge,
-        AutoStart, ItemOpen, ItemNew, ItemCloseWindow, ItemPin, ItemUnpin, ItemShowInFolder, AddFile,
-        MoreOpen, ItemToMore, ItemPinToMore,
-    }
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -96,6 +99,7 @@ internal sealed class DockApp : IDisposable
     private TrayIcon? _tray;
     private LayeredWindow? _sensor;
     private AppPicker? _picker;
+    private readonly OwnDesktop _desktop;
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
     private bool _exitRequested;
@@ -125,6 +129,7 @@ internal sealed class DockApp : IDisposable
         _window.MessageHandler = OnMessage;
         _window.Destroyed += () => Win32.PostQuitMessage(0);
         _pump = new FramePump(_window.Handle);
+        _desktop = new OwnDesktop(_config) { MenuRequested = ShowDesktopMenu };
     }
 
     public void Start()
@@ -160,7 +165,7 @@ internal sealed class DockApp : IDisposable
         Log.Info($"startup: {tItems:F0} ms after the metrics, {Log.MsSinceStart() - tItems:F0} ms to resolve and prepare {_pinned.Count} pinned icons" +
             (_more.Count > 0 ? $" and {_more.Count} kept in more apps" : ""));
         double tWallpaper = Log.MsSinceStart();
-        EnsureWallpaper(Wallpaper.Query(_window.Handle));
+        EnsureWallpaper(CurrentWallpaper());
         Log.Info($"startup: {Log.MsSinceStart():F0} ms after the wallpaper, {Log.MsSinceStart() - tWallpaper:F0} ms for it");
         firstScan.Join(TimeSpan.FromSeconds(2));
         OnScanned();
@@ -174,7 +179,15 @@ internal sealed class DockApp : IDisposable
         _pump.RequestFrame();
         Win32.SetTimer(_window.Handle, (nint)TimerId.Trim, 2500, 0);
         Log.Info($"ready in {Log.MsSinceStart():F0} ms: {_visible.Count} items, window {_g.Window}, dpi {_m.Dpi}, mode {_config.ShowMode}, edge {_config.Edge}");
+        // Our own desktop follows once the dock is up: painting a whole monitor must not hold the dock's first frame.
+        Win32.PostMessageW(_window.Handle, WM_APP.DesktopApply, 0, 0);
     }
+
+    /// <summary>
+    /// The wallpaper as the dock should see it: the picture of our own desktop when one is chosen, otherwise what
+    /// Windows shows. The glass and the pictures for development are made from it.
+    /// </summary>
+    private Wallpaper.Info CurrentWallpaper() => _desktop.Effective(Wallpaper.Query(_window.Handle));
 
     // ---------------------------------------------------------------- geometry & assets
 
@@ -380,7 +393,7 @@ internal sealed class DockApp : IDisposable
         }
     }
 
-    private void RebuildGlass(bool force = false) => RebuildGlass(Wallpaper.Query(_window.Handle), force);
+    private void RebuildGlass(bool force = false) => RebuildGlass(CurrentWallpaper(), force);
 
     /// <summary>Bakes the plate: blurred wallpaper, tint, sheen. Cheap unless the wallpaper itself has to be decoded.</summary>
     private void RebuildGlass(Wallpaper.Info info, bool force = false)
@@ -584,6 +597,7 @@ internal sealed class DockApp : IDisposable
         if (msg == WM_APP.SystemChange) { OnSystemChange(); return 0; }
         if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
         if (msg == WM_APP.Tray) { OnTray(wParam, lParam); return 0; }
+        if (msg == WM_APP.DesktopApply) { _desktop.Apply(); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); return 0; }
 
         switch (msg)
@@ -647,7 +661,7 @@ internal sealed class DockApp : IDisposable
             if (changes.HasFlag(SystemChange.Display)) OnDisplayChange();
             else if (changes.HasFlag(SystemChange.Settings)) OnSettingChange();
             else if (changes.HasFlag(SystemChange.Theme)) RefreshTheme();
-            if (changes.HasFlag(SystemChange.Power)) { RebuildGlass(force: true); _pump.RequestFrame(); }
+            if (changes.HasFlag(SystemChange.Power)) { _desktop.Apply(); RebuildGlass(force: true); _pump.RequestFrame(); }   // the wallpaper often changes across a lock
             if (changes.HasFlag(SystemChange.Snapshot) && _snapshotPrefix.Length > 0) SnapshotTo(_snapshotPrefix);
         }
         catch (Exception ex) { Log.Error(ex); }
@@ -736,6 +750,7 @@ internal sealed class DockApp : IDisposable
         RefreshTheme();
         ReadScreenMetrics();
         RefreshLayout();
+        _desktop.Apply();   // the wallpaper Windows shows may have changed
         RebuildGlass();
         _pump.RequestFrame();
     }
@@ -758,6 +773,7 @@ internal sealed class DockApp : IDisposable
         if (_moreEntry is { } more) RebuildSprites(more);
         _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontLatin = null; _fontCjk = null;
         RefreshLayout();
+        _desktop.Apply();   // the monitors moved, or there are more of them now
         _pump.RequestFrame();
     }
 
@@ -1296,9 +1312,76 @@ internal sealed class DockApp : IDisposable
 
     private void AddPicked(bool folders)
     {
-        string? path = ItemResolver.PickItem(_window.Handle, folders);
+        string? path = ItemResolver.PickItem(_window.Handle, folders ? PickFor.Folder : PickFor.Item);
         if (path is not null) Pin(path, null, AppGroup.Dock);
     }
+
+    // ---------------------------------------------------------------- our own desktop
+
+    /// <summary>The menu of our own desktop. Its windows never take the focus, so the dock's window hosts the menu.</summary>
+    private void ShowDesktopMenu(Point at)
+    {
+        using var menu = new MenuBuilder();
+        DesktopSettings desktop = _config.Desktop;
+        menu.Item(Cmd.DesktopWallpaper, "更换壁纸…");
+        if (desktop.Wallpaper == DesktopWallpaper.Picture)
+        {
+            menu.Submenu("壁纸显示方式", sub =>
+            {
+                sub.Item(Cmd.DesktopFitFill, "填充", desktop.Fit == WallpaperFit.Fill);
+                sub.Item(Cmd.DesktopFitFit, "适应", desktop.Fit == WallpaperFit.Fit);
+                sub.Item(Cmd.DesktopFitStretch, "拉伸", desktop.Fit == WallpaperFit.Stretch);
+                sub.Item(Cmd.DesktopFitCenter, "居中", desktop.Fit == WallpaperFit.Center);
+            });
+            menu.Item(Cmd.DesktopUseWindows, "恢复 Windows 壁纸");
+        }
+        menu.Separator();
+        menu.Item(Cmd.AddApp, "添加应用…");
+        menu.Item(Cmd.DesktopFolder, "打开“桌面”文件夹");
+        menu.Separator();
+        menu.Item(Cmd.DesktopDisplaySettings, "显示设置");
+        menu.Item(Cmd.DesktopPersonalize, "个性化");
+        menu.Separator();
+        menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: true);
+        menu.Submenu("设置", AppendSettings);
+        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
+
+    private void PickWallpaper()
+    {
+        string? path = ItemResolver.PickItem(_window.Handle, PickFor.Picture);
+        if (path is null) return;
+        try { using var check = new Bitmap(path); }
+        catch (Exception ex)
+        {
+            Log.Warn($"the chosen wallpaper cannot be read: {ex.Message}");
+            _tray?.ShowBalloon("这张图片读不了", "换一张 jpg、png 或 bmp 图片试试。");
+            return;
+        }
+        _config.Desktop.Wallpaper = DesktopWallpaper.Picture;
+        _config.Desktop.Path = path;
+        _config.Save();
+        Log.Info($"own desktop: wallpaper -> {path}");
+        DesktopChanged();
+    }
+
+    private void SetWallpaperFit(WallpaperFit fit)
+    {
+        _config.Desktop.Fit = fit;
+        _config.Save();
+        DesktopChanged();
+    }
+
+    /// <summary>What our own desktop shows changed: its windows are brought up to date, and the glass follows.</summary>
+    private void DesktopChanged()
+    {
+        _desktop.Apply();
+        RebuildGlass(force: true);
+        _pump.RequestFrame();
+    }
+
+    /// <summary>Opens a folder, file or settings page the way a click on it does.</summary>
+    private static void LaunchTarget(string target) => LaunchInfo(new ItemInfo { Target = target, Name = target, Key = target });
 
     // ---------------------------------------------------------------- kept apps & the sheets
 
@@ -1384,7 +1467,7 @@ internal sealed class DockApp : IDisposable
     internal Rectangle DockBounds => _g.Window;
 
     /// <summary>The wallpaper, sharp and at full resolution, for the given part of the screen (pictures for development).</summary>
-    internal Bitmap RenderWallpaper(Rectangle region) => Wallpaper.Render(region, Wallpaper.Query(_window.Handle), 1f, 0);
+    internal Bitmap RenderWallpaper(Rectangle region) => Wallpaper.Render(region, CurrentWallpaper(), 1f, 0);
 
     /// <summary>Font of the dock's families for a text: CJK glyphs come from YaHei, everything else from Segoe. <paramref name="dipPoints"/> is the size at 96 DPI.</summary>
     internal Font CreateFont(string text, float dipPoints, FontStyle style = FontStyle.Regular)
@@ -1402,7 +1485,7 @@ internal sealed class DockApp : IDisposable
     /// </summary>
     internal Bitmap BuildSheet(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip)
     {
-        EnsureWallpaper(Wallpaper.Query(_window.Handle));
+        EnsureWallpaper(CurrentWallpaper());
         var origin = new Point(
             (int)MathF.Round((windowBounds.X - _blurArea.X) * Quarter),
             (int)MathF.Round((windowBounds.Y - _blurArea.Y) * Quarter));
@@ -1482,6 +1565,7 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.AddFolder, "添加文件夹…");
         menu.Item(Cmd.AddFile, "添加文件或快捷方式…");
         menu.Separator();
+        menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: _config.Desktop.Enabled);
         AppendSettings(menu);
         menu.Separator();
         menu.Item(Cmd.Exit, "退出 DayouDock");
@@ -1557,6 +1641,24 @@ internal sealed class DockApp : IDisposable
             case Cmd.ItemToMore when item is { Pinned: not null } && item != _moreEntry: Move(item.Pinned, AppGroup.More); break;
             case Cmd.ItemPinToMore when item is not null && item.Pinned is null: PinToMore(item); break;
             case Cmd.MoreOpen when item == _moreEntry: ShowPicker(SheetMode.More); break;
+            case Cmd.DesktopWallpaper: PickWallpaper(); break;
+            case Cmd.DesktopFitFill: SetWallpaperFit(WallpaperFit.Fill); break;
+            case Cmd.DesktopFitFit: SetWallpaperFit(WallpaperFit.Fit); break;
+            case Cmd.DesktopFitStretch: SetWallpaperFit(WallpaperFit.Stretch); break;
+            case Cmd.DesktopFitCenter: SetWallpaperFit(WallpaperFit.Center); break;
+            case Cmd.DesktopUseWindows:
+                _config.Desktop.Wallpaper = DesktopWallpaper.Windows;
+                _config.Save();
+                DesktopChanged();
+                break;
+            case Cmd.DesktopToggle:
+                _config.Desktop.Enabled = !_config.Desktop.Enabled;
+                _config.Save();
+                DesktopChanged();
+                break;
+            case Cmd.DesktopFolder: LaunchTarget(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); break;
+            case Cmd.DesktopDisplaySettings: LaunchTarget("ms-settings:display"); break;
+            case Cmd.DesktopPersonalize: LaunchTarget("ms-settings:personalization"); break;
             case Cmd.ItemShowInFolder when item is not null:
                 var sei = new SHELLEXECUTEINFO
                 {
@@ -1602,6 +1704,7 @@ internal sealed class DockApp : IDisposable
         _pump.Dispose();
         _picker?.Dispose();
         _sensor?.Dispose();
+        _desktop.Dispose();   // the Windows desktop is showing again from here on
         _window.Dispose();
     }
 
@@ -1616,7 +1719,7 @@ internal sealed class DockApp : IDisposable
         using (var dock = _window.Snapshot()) dock.Save(prefix + ".png", ImageFormat.Png);
         Rectangle bounds = _g.Window;
         var region = new Rectangle(bounds.X - GlassPad, bounds.Y - GlassPad, bounds.Width + 2 * GlassPad, bounds.Height + 2 * GlassPad);
-        using (var scene = Wallpaper.Render(region, Wallpaper.Query(_window.Handle), 1f, 0))
+        using (var scene = Wallpaper.Render(region, CurrentWallpaper(), 1f, 0))
         {
             using var g = Graphics.FromImage(scene);
             using var dock = _window.Snapshot();
@@ -1655,49 +1758,10 @@ internal sealed class DockApp : IDisposable
         foreach (DockItem item in _more) item.Dispose();
         _moreEntry?.Dispose();
         foreach (DockItem item in _runningItems.Values) item.Dispose();
+        _desktop.Dispose();
         _glass?.Dispose();
         _wallpaperBlur?.Dispose();
         _fontLatin?.Dispose();
         _fontCjk?.Dispose();
-    }
-
-    /// <summary>Thin wrapper over Win32 popup menus. Destroying the root also destroys its submenus.</summary>
-    private sealed class MenuBuilder : IDisposable
-    {
-        private readonly nint _root = Win32.CreatePopupMenu();
-
-        public void Item(Cmd command, string text, bool isChecked = false)
-        {
-            uint flags = Win32.MF_STRING | Win32.MF_BYPOSITION | (isChecked ? Win32.MF_CHECKED : 0);
-            Win32.AppendMenuW(_root, flags, (nint)command, text);
-        }
-
-        public void Separator() => Win32.AppendMenuW(_root, Win32.MF_SEPARATOR, 0, null);
-
-        /// <summary>Adds a submenu. Ownership passes to this menu, so the submenu must not be disposed separately.</summary>
-        public void Submenu(string text, Action<MenuBuilder> fill)
-        {
-            var submenu = new MenuBuilder();
-            fill(submenu);
-            Win32.AppendMenuW(_root, Win32.MF_STRING | Win32.MF_POPUP | Win32.MF_BYPOSITION, submenu._root, text);
-        }
-
-        /// <summary>Shows the menu at the cursor. Returns the chosen command, or 0 when dismissed.</summary>
-        public Cmd ShowAtCursor(nint hwnd)
-        {
-            Win32.GetCursorPos(out POINT cursor);
-            return Show(hwnd, cursor.X, cursor.Y);
-        }
-
-        public Cmd Show(nint hwnd, int x, int y)
-        {
-            nint previous = Win32.GetForegroundWindow();
-            Win32.SetForegroundWindow(hwnd);            // popup menus need a foreground owner to close on outside clicks
-            int choice = Win32.TrackPopupMenuEx(_root, Win32.TPM_RETURNCMD | Win32.TPM_RIGHTBUTTON | Win32.TPM_NONOTIFY, x, y, hwnd, 0);
-            if (previous != 0 && previous != hwnd) Win32.SetForegroundWindow(previous);
-            return (Cmd)choice;
-        }
-
-        public void Dispose() => Win32.DestroyMenu(_root);
     }
 }

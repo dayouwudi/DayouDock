@@ -34,6 +34,17 @@ internal static class Program
             File.WriteAllText(args[2], $"{(ok ? "ok" : "failed")}: error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
             return ok ? 0 : 1;
         }
+        if (args.Length > 1 && args[0] == "--autostart")
+        {
+            // Development aid: turn "start with Windows" on or off, the way the menu does.
+            bool enable = args[1] == "on";
+            AutoStart.Set(enable);
+            AppConfig config = AppConfig.Load();
+            config.StartWithWindows = enable;
+            config.Save();
+            Console.WriteLine($"start with Windows: {(AutoStart.IsEnabled() ? "on" : "off")}");
+            return 0;
+        }
         if (args.Length > 3 && args[0] == "--icon")
         {
             // Development aid: the picture the shell hands out for one item at one size, saved as it came (no tile

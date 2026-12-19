@@ -110,6 +110,25 @@ internal struct WINDOWCOMPOSITIONATTRIBDATA { public int Attrib; public nint Dat
 [StructLayout(LayoutKind.Sequential)]
 internal struct APPBARDATA { public int cbSize; public nint hWnd; public uint uCallbackMessage, uEdge; public RECT rc; public nint lParam; }
 
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct PAINTSTRUCT
+{
+    public nint hdc;
+    public bool Erase;
+    public RECT Paint;
+    public bool Restore, IncUpdate;
+    public fixed byte Reserved[32];
+}
+
+/// <summary>The fields of WINDOWPOS that DayouDock reads; the window procedure is handed a pointer to one.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct WINDOWPOS
+{
+    public nint hwnd, hwndInsertAfter;
+    public int X, Y, CX, CY;
+    public uint Flags;
+}
+
 /// <summary>Window messages DayouDock cares about.</summary>
 internal static class WM
 {
@@ -118,7 +137,7 @@ internal static class WM
         SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047,
         CONTEXTMENU = 0x007B, DISPLAYCHANGE = 0x007E, NCCREATE = 0x0081, NCACTIVATE = 0x0086, NCHITTEST = 0x0084,
         TIMER = 0x0113, COMMAND = 0x0111, SYSCOMMAND = 0x0112, MOUSEMOVE = 0x0200, LBUTTONDOWN = 0x0201, LBUTTONUP = 0x0202,
-        KEYDOWN = 0x0100, KEYUP = 0x0101, PAINT = 0x000F,
+        KEYDOWN = 0x0100, KEYUP = 0x0101, PAINT = 0x000F, SIZE = 0x0005,
         LBUTTONDBLCLK = 0x0203, RBUTTONDOWN = 0x0204, RBUTTONUP = 0x0205, MBUTTONDOWN = 0x0207, MBUTTONUP = 0x0208,
         MOUSEWHEEL = 0x020A, CAPTURECHANGED = 0x0215, ENTERSIZEMOVE = 0x0231, EXITSIZEMOVE = 0x0232,
         MOUSEHOVER = 0x02A1, NCMOUSELEAVE = 0x02A2, MOUSELEAVE = 0x02A3,
@@ -139,6 +158,9 @@ internal static class WM_APP
     public const uint PickerIcons = 0x8007; // entries of the "add apps" sheet that the reader thread has read
     public const uint ShowPicker = 0x8008;  // open the "add apps" sheet (development aid)
     public const uint PickerSnapshot = 0x8009; // save a picture of the sheet (development aid)
+    public const uint DesktopOrder = 0x800A; // put our desktop back in its place in the order of windows
+    public const uint DesktopApply = 0x800B; // show, hide or update our own desktop (deferred, so it never delays the dock's first frame)
+    public const uint DesktopPicture = 0x800C; // a desktop window's picture, rendered on a thread
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>
@@ -165,6 +187,8 @@ internal static partial class Win32
     public const uint SPI_GETWORKAREA = 0x0030;
     public const uint GR_GDIOBJECTS = 0, GR_USEROBJECTS = 1;
     public const uint SRCCOPY = 0x00CC0020, CAPTUREBLT = 0x40000000;
+    public const int GW_HWNDNEXT = 2;                      // the window below this one in the order of windows
+    public const uint SC_MINIMIZE = 0xF020, SIZE_MINIMIZED = 1;
 
     public const int WCA_ACCENT_POLICY = 0x13;
     public const int ACCENT_DISABLED = 0, ACCENT_ENABLE_BLURBEHIND = 3, ACCENT_ENABLE_ACRYLICBLURBEHIND = 4, ACCENT_ENABLE_HOSTBACKDROP = 5;
@@ -181,8 +205,24 @@ internal static partial class Win32
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     internal static extern bool UnregisterClassW(string lpClassName, nint hInstance);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern nint CreateWindowExW(int dwExStyle, string lpClassName, string lpWindowName, int dwStyle, int x, int y, int nWidth, int nHeight, nint hWndParent, nint hMenu, nint hInstance, nint lpParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern nint BeginPaint(nint hWnd, out PAINTSTRUCT paint);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool EndPaint(nint hWnd, ref PAINTSTRUCT paint);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool InvalidateRect(nint hWnd, nint rect, bool erase);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern nint GetWindow(nint hWnd, int command);
+
+    /// <summary>The window of the Windows desktop itself ("Progman"): the wallpaper and the desktop icons.</summary>
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern nint GetShellWindow();
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern nint DefWindowProcW(nint hWnd, uint msg, nint wParam, nint lParam);
@@ -286,6 +326,9 @@ internal static partial class Win32
 
     [DllImport("gdi32.dll", ExactSpelling = true)]
     internal static extern nint CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
+
+    [DllImport("gdi32.dll", SetLastError = true, ExactSpelling = true)]
+    internal static extern int SetDIBitsToDevice(nint hdc, int xDest, int yDest, int width, int height, int xSrc, int ySrc, uint startScan, uint scanLines, nint bits, ref BITMAPINFO info, uint colorUse);
 
     [DllImport("gdi32.dll", SetLastError = true, ExactSpelling = true)]
     internal static extern bool BitBlt(nint hdc, int x, int y, int w, int h, nint hdcSrc, int x1, int y1, uint rop);

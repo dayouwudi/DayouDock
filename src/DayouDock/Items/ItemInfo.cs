@@ -23,6 +23,9 @@ public sealed class ItemInfo
     public bool IsFolder { get; init; }
 }
 
+/// <summary>What the system picker is opened for.</summary>
+public enum PickFor { Item, Folder, Picture }
+
 /// <summary>Turns a pinned target string into launchable, matchable, drawable information.</summary>
 internal static class ItemResolver
 {
@@ -248,19 +251,27 @@ internal static class ItemResolver
         catch { return null; }
     }
 
-    /// <summary>System picker for something to pin. Returns an absolute path, or null when cancelled.</summary>
+    /// <summary>System picker for something to pin, or for a picture. Returns an absolute path, or null when cancelled.</summary>
     [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "COM class activation: the runtime calls CoCreateInstance, no constructor metadata is involved.")]
-    public static string? PickItem(nint parentWindow, bool folders)
+    public static string? PickItem(nint parentWindow, PickFor what)
     {
         var dialog = (IFileOpenDialog)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"))!)!;
         try
         {
+            bool folders = what == PickFor.Folder;
             dialog.GetOptions(out uint options);
             dialog.SetOptions(options | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
-            dialog.SetTitle(folders ? "选择要放到程序坞的文件夹" : "选择要放到程序坞的应用、快捷方式或文件");
+            dialog.SetTitle(what switch
+            {
+                PickFor.Folder => "选择要放到程序坞的文件夹",
+                PickFor.Picture => "选择一张图片作为桌面壁纸",
+                _ => "选择要放到程序坞的应用、快捷方式或文件",
+            });
             if (!folders)
             {
-                (string Name, string Spec)[] filters = [("应用与快捷方式", "*.exe;*.lnk;*.bat;*.cmd;*.url"), ("所有文件", "*.*")];
+                (string Name, string Spec)[] filters = what == PickFor.Picture
+                    ? [("图片", "*.jpg;*.jpeg;*.png;*.bmp"), ("所有文件", "*.*")]
+                    : [("应用与快捷方式", "*.exe;*.lnk;*.bat;*.cmd;*.url"), ("所有文件", "*.*")];
                 nint array = BuildFilters(filters);
                 try { dialog.SetFileTypes((uint)filters.Length, array); }
                 finally { FreeFilters(array, filters.Length); }
