@@ -110,6 +110,15 @@ internal struct WINDOWCOMPOSITIONATTRIBDATA { public int Attrib; public nint Dat
 [StructLayout(LayoutKind.Sequential)]
 internal struct APPBARDATA { public int cbSize; public nint hWnd; public uint uCallbackMessage, uEdge; public RECT rc; public nint lParam; }
 
+/// <summary>What a process has committed and has in RAM. Only the commit charge is read (what Task Manager lists as "commit size").</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct PROCESS_MEMORY_COUNTERS
+{
+    public uint cbSize, PageFaultCount;
+    public nint PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
+        QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct PAINTSTRUCT
 {
@@ -346,6 +355,9 @@ internal static partial class Win32
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     internal static extern bool SetProcessWorkingSetSize(nint hProcess, nint min, nint max);
+
+    [DllImport("psapi.dll", ExactSpelling = true, SetLastError = true)]
+    internal static extern bool GetProcessMemoryInfo(nint process, out PROCESS_MEMORY_COUNTERS memory, uint size);
 
     // --- dwmapi ---
     [DllImport("dwmapi.dll", ExactSpelling = true)]

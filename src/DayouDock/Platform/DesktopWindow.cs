@@ -46,6 +46,8 @@ internal sealed unsafe class DesktopWindow : IDisposable
 
     /// <summary>A right-click on the desktop, in screen coordinates.</summary>
     public Action<Point>? MenuRequested { get; set; }
+    /// <summary>A held picture (the size of the monitor) has been let go: its memory is the dock's to hand back.</summary>
+    public Action? PictureReleased { get; set; }
 
     public DesktopWindow(Wallpaper.Info info)
     {
@@ -224,8 +226,10 @@ internal sealed unsafe class DesktopWindow : IDisposable
     {
         _wanted++;   // whatever a thread may still be rendering is no longer wanted
         if (Handle != 0) Win32.KillTimer(Handle, ReleaseTimer);
-        _picture?.Dispose();
+        if (_picture is null) return;
+        _picture.Dispose();
         _picture = null;
+        PictureReleased?.Invoke();
     }
 
     private sealed record Picture(Bitmap Image, int Stamp);
@@ -349,6 +353,8 @@ internal sealed class OwnDesktop : IDisposable
 
     /// <summary>A right-click on the desktop, in screen coordinates.</summary>
     public Action<Point>? MenuRequested { get; set; }
+    /// <summary>One of the desktop's windows let go of its picture: the size of the monitor, once held.</summary>
+    public Action? PictureReleased { get; set; }
 
     public OwnDesktop(AppConfig config)
     {
@@ -378,7 +384,11 @@ internal sealed class OwnDesktop : IDisposable
             DesktopWindow? window = _windows.FirstOrDefault(w => w.MonitorId == monitor.MonitorId);
             if (window is null)
             {
-                window = new DesktopWindow(Effective(monitor)) { MenuRequested = p => MenuRequested?.Invoke(p) };
+                window = new DesktopWindow(Effective(monitor))
+                {
+                    MenuRequested = p => MenuRequested?.Invoke(p),
+                    PictureReleased = () => PictureReleased?.Invoke(),
+                };
                 Log.Info($"own desktop: a window for monitor {monitor.MonitorId} at {monitor.Monitor.Left},{monitor.Monitor.Top} {monitor.Monitor.Width}x{monitor.Monitor.Height}");
             }
             else window.SetInfo(Effective(monitor));

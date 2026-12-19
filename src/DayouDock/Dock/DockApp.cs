@@ -47,6 +47,8 @@ internal sealed class DockApp : IDisposable
     private const int WireHoldMs = 600;                      // after the pointer left the screen edge: time to cross the strip the taskbar slides into
     private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start): time enough to reach it
     private const int EdgePollMs = 150;                      // only while the pointer rests on the edge wire: is it still there?
+    private const int QuietMs = 10000;                       // no change among the windows for this long: the activity is over
+    private const long TrimGrowthBytes = 4L << 20;           // committed memory grown by this much since the last trim: trim again
     private const int RescanDebounceMs = 70;
     private const int OverlapDebounceMs = 160;               // window drags arrive in bursts; check overlap less often
     private const int GlassPad = 80;                         // wallpaper margin sampled around the window
@@ -55,7 +57,7 @@ internal sealed class DockApp : IDisposable
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
 
-    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, Edge = 4, LaunchBase = 1000 }
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, Edge = 4, TrimCheck = 5, LaunchBase = 1000 }
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -123,6 +125,7 @@ internal sealed class DockApp : IDisposable
     // Visibility state
     private bool _overlap, _peeking;
     private nint _edgeForeground;   // the front window when the pointer touched the edge wire
+    private long _trimmedPrivate;   // what this process had committed right after the last trim
     private float _slide = 1f, _slideTarget = 1f;    // 0 = fully in, 1 = fully out
     private double _lastFrame;
     private int _frames;                              // frames rendered so far (diagnostics)
@@ -135,7 +138,7 @@ internal sealed class DockApp : IDisposable
         _window.MessageHandler = OnMessage;
         _window.Destroyed += () => Win32.PostQuitMessage(0);
         _pump = new FramePump(_window.Handle);
-        _desktop = new OwnDesktop(_config) { MenuRequested = ShowDesktopMenu };
+        _desktop = new OwnDesktop(_config) { MenuRequested = ShowDesktopMenu, PictureReleased = TrimSoon };
     }
 
     public void Start()
@@ -504,6 +507,8 @@ internal sealed class DockApp : IDisposable
         // The taskbar comes out in front of the edge sensor when it is called for; once it has gone away again, the
         // sensor goes back in front of its exposed strip, so that the edge still brings the dock out.
         if (_sensor is { Visible: true }) _sensor.BringToTop();
+        // Once the windows have stopped changing, what the activity left behind may be given back (see OnTimer).
+        Win32.SetTimer(_window.Handle, (nint)TimerId.TrimCheck, QuietMs, 0);
     }
 
     private void SyncWindows()
@@ -709,6 +714,10 @@ internal sealed class DockApp : IDisposable
         SystemChange changes = _pendingChanges;
         _pendingChanges = SystemChange.None;
         if (_exitRequested) return;
+        // These redo pictures the size of the screen (wallpaper, glass, icons): what that leaves behind is handed
+        // back once it has settled.
+        bool heavy = changes.HasFlag(SystemChange.Display) || changes.HasFlag(SystemChange.Settings)
+            || changes.HasFlag(SystemChange.Theme) || changes.HasFlag(SystemChange.Power);
         try
         {
             if (changes.HasFlag(SystemChange.Display)) OnDisplayChange();
@@ -718,6 +727,7 @@ internal sealed class DockApp : IDisposable
             if (changes.HasFlag(SystemChange.Snapshot) && _snapshotPrefix.Length > 0) SnapshotTo(_snapshotPrefix);
         }
         catch (Exception ex) { Log.Error(ex); }
+        if (heavy) TrimSoon();
     }
 
     private nint? OnSensorMessage(uint msg, nint wParam, nint lParam)
@@ -784,11 +794,7 @@ internal sealed class DockApp : IDisposable
         else if (id == (int)TimerId.Trim)
         {
             Win32.KillTimer(hwnd, id);
-            // Aggressive also compacts the large-object heap and hands freed segments back to Windows.
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            Win32.SetProcessWorkingSetSize(Win32.GetCurrentProcess(), -1, -1);
-            using var self = System.Diagnostics.Process.GetCurrentProcess();
-            Log.Info($"trimmed: live {GC.GetTotalMemory(false) / 1048576.0:F1} MB, GC heap {GC.GetGCMemoryInfo().HeapSizeBytes / 1048576.0:F1} MB, private {self.PrivateMemorySize64 / 1048576.0:F1} MB, working set {self.WorkingSet64 / 1048576.0:F1} MB");
+            Trim();
             if (_welcomePending)
             {
                 _welcomePending = false;
@@ -796,6 +802,13 @@ internal sealed class DockApp : IDisposable
                 _config.FirstRunDone = true;
                 _config.Save();
             }
+        }
+        else if (id == (int)TimerId.TrimCheck)
+        {
+            Win32.KillTimer(hwnd, id);
+            // The windows have been quiet for a while. What the activity left behind is given back, but only when there
+            // is a notable amount of it: a collection is work, and most bursts leave nothing worth it.
+            if (PrivateBytes() - _trimmedPrivate >= TrimGrowthBytes) Trim();
         }
         else if (id >= (int)TimerId.LaunchBase)
         {
@@ -808,6 +821,26 @@ internal sealed class DockApp : IDisposable
                 item.LaunchPending = false;
             }
         }
+    }
+
+    /// <summary>
+    /// Hands memory back: a full collection, which also gives freed segments to Windows, then the empty pages of the
+    /// working set. What is left is the program's own floor; it is remembered, so that later growth can be told from it.
+    /// </summary>
+    private void Trim()
+    {
+        // Aggressive also compacts the large-object heap.
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        Win32.SetProcessWorkingSetSize(Win32.GetCurrentProcess(), -1, -1);
+        _trimmedPrivate = PrivateBytes();
+        Log.Info($"trimmed: live {GC.GetTotalMemory(false) / 1048576.0:F1} MB, GC heap {GC.GetGCMemoryInfo().HeapSizeBytes / 1048576.0:F1} MB, private {_trimmedPrivate / 1048576.0:F1} MB, working set {Environment.WorkingSet / 1048576.0:F1} MB");
+    }
+
+    /// <summary>What this process has committed, in bytes: the "commit size" of Task Manager.</summary>
+    private static long PrivateBytes()
+    {
+        Win32.GetProcessMemoryInfo(Win32.GetCurrentProcess(), out PROCESS_MEMORY_COUNTERS memory, (uint)Marshal.SizeOf<PROCESS_MEMORY_COUNTERS>());
+        return memory.PagefileUsage;
     }
 
     private void OnSettingChange()
@@ -1564,7 +1597,11 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>Hands back what something transient allocated (the app sheet, for one) a few seconds after it is done.</summary>
-    internal void TrimSoon() => Win32.SetTimer(_window.Handle, (nint)TimerId.Trim, 3000, 0);
+    /// <summary>Activity left memory behind: it is handed back a moment later (one shot; nothing stays armed while idle).</summary>
+    internal void TrimSoon()
+    {
+        if (!_exitRequested) Win32.SetTimer(_window.Handle, (nint)TimerId.Trim, 3000, 0);
+    }
 
     private void ShowPicker(SheetMode mode = SheetMode.Add)
     {
