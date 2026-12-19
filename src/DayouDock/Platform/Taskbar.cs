@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Runtime.InteropServices;
 using DayouDock.Native;
 
@@ -24,5 +25,32 @@ internal static class Taskbar
     {
         var bar = new APPBARDATA { cbSize = Marshal.SizeOf<APPBARDATA>(), lParam = enable ? ABS_AUTOHIDE | ABS_ALWAYSONTOP : ABS_ALWAYSONTOP };
         if (Win32.SHAppBarMessage(ABM_SETSTATE, ref bar) == 0) Log.Warn("the taskbar did not take the auto-hide setting");
+    }
+
+    /// <summary>
+    /// The work area with room left for a taskbar that hides itself. Windows reports the whole screen while such a
+    /// taskbar is away, but the dock must not sit where the taskbar slides in from: it would be covered every time
+    /// the taskbar comes out. So that strip is taken off the work area, as if the taskbar were showing.
+    /// </summary>
+    public static Rectangle LeavingRoomForHiddenTaskbar(Rectangle workArea)
+    {
+        if (!AutoHides()) return workArea;
+        int size = Thickness();
+        if (size <= 0) return workArea;
+        return Win32.TaskbarEdge() switch
+        {
+            0 => new Rectangle(workArea.Left + size, workArea.Top, Math.Max(0, workArea.Width - size), workArea.Height),
+            1 => new Rectangle(workArea.Left, workArea.Top + size, workArea.Width, Math.Max(0, workArea.Height - size)),
+            2 => new Rectangle(workArea.Left, workArea.Top, Math.Max(0, workArea.Width - size), workArea.Height),
+            _ => new Rectangle(workArea.Left, workArea.Top, workArea.Width, Math.Max(0, workArea.Height - size)),
+        };
+    }
+
+    /// <summary>How much of the screen the taskbar takes across its edge, in pixels (the same while it is away).</summary>
+    private static int Thickness()
+    {
+        nint tray = Win32.FindWindowW("Shell_TrayWnd", null);
+        if (tray == 0 || !Win32.GetWindowRect(tray, out RECT rect)) return 0;
+        return Win32.TaskbarEdge() is 0 or 2 ? rect.Width : rect.Height;
     }
 }

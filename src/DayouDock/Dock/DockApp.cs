@@ -213,7 +213,8 @@ internal sealed class DockApp : IDisposable
 
     private void ReadScreenMetrics()
     {
-        _workArea = Win32.PrimaryWorkArea();
+        // A taskbar that hides itself still gets its strip: the dock sits above where it slides in, never under it.
+        _workArea = Taskbar.LeavingRoomForHiddenTaskbar(Win32.PrimaryWorkArea());
         nint monitor = Win32.MonitorFromWindow(_window.Handle, Win32.MONITOR_DEFAULTTONEAREST);
         var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
         _monitorArea = Win32.GetMonitorInfoW(monitor, ref info) ? info.rcMonitor : _workArea;
