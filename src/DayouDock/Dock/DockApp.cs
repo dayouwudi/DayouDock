@@ -47,6 +47,7 @@ internal sealed class DockApp : IDisposable
     private const int RescanDebounceMs = 70;
     private const int OverlapDebounceMs = 160;               // window drags arrive in bursts; check overlap less often
     private const int GlassPad = 80;                         // wallpaper margin sampled around the window
+    private const int TaskbarCorner = 160;                   // of the bottom edge, at its right end: where the hiding Windows taskbar comes out
     private const uint WM_POWERBROADCAST = 0x0218, PBT_APMRESUMEAUTOMATIC = 0x0012;
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
@@ -460,11 +461,14 @@ internal sealed class DockApp : IDisposable
             _sensor.MessageHandler = OnSensorMessage;
         }
         Rectangle screen = _monitorArea;
+        // When the Windows taskbar hides itself along the same edge as the dock, the last stretch of that edge is
+        // left to it: the pointer there brings the taskbar out, anywhere else along the edge it brings the dock out.
+        bool shared = _config.Edge == DockEdge.Bottom && Taskbar.AutoHides() && Win32.TaskbarEdge() == 3;
         Rectangle rect = _config.Edge switch
         {
             DockEdge.Left => new Rectangle(screen.Left, screen.Top, 2, screen.Height),
             DockEdge.Right => new Rectangle(screen.Right - 2, screen.Top, 2, screen.Height),
-            _ => new Rectangle(screen.Left, screen.Bottom - 2, screen.Width, 2),
+            _ => new Rectangle(screen.Left, screen.Bottom - 2, screen.Width - (shared ? TaskbarCorner : 0), 2),
         };
         if (_sensor.Bounds != rect)
         {
@@ -475,7 +479,7 @@ internal sealed class DockApp : IDisposable
             _sensor.Present();
         }
         bool needed = _config.ShowMode == ShowMode.AutoHide || (_config.ShowMode == ShowMode.SmartHide && _overlap);
-        if (needed) _sensor.Show(); else _sensor.Hide();
+        if (needed) { _sensor.Show(); _sensor.BringToTop(); } else _sensor.Hide();   // in front of the taskbar's exposed strip
     }
 
     // ---------------------------------------------------------------- running apps & visibility
@@ -494,6 +498,9 @@ internal sealed class DockApp : IDisposable
     {
         SyncWindows();
         UpdateOverlap();
+        // The taskbar comes out in front of the edge sensor when it is called for; once it has gone away again, the
+        // sensor goes back in front of its exposed strip, so that the edge still brings the dock out.
+        if (_sensor is { Visible: true }) _sensor.BringToTop();
     }
 
     private void SyncWindows()
