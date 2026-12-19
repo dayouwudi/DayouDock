@@ -135,7 +135,7 @@ internal static class WM_APP
     public const uint SystemChange = 0x8004; // theme / display / wallpaper / snapshot work deferred from sent messages
     public const uint Scan = 0x8005;       // enumerate application windows
     public const uint PickerApps = 0x8006; // the app list for the "add apps" sheet arrived
-    public const uint PickerIcons = 0x8007; // resolve the next few entries of the "add apps" sheet
+    public const uint PickerIcons = 0x8007; // entries of the "add apps" sheet that the reader thread has read
     public const uint ShowPicker = 0x8008;  // open the "add apps" sheet (development aid)
     public const uint PickerSnapshot = 0x8009; // save a picture of the sheet (development aid)
 }

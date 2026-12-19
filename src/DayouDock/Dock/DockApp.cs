@@ -49,7 +49,7 @@ internal sealed class DockApp : IDisposable
     }
 
     private readonly AppConfig _config;
-    private readonly bool _showWelcome;
+    private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
     private readonly LayeredWindow _window;
     private readonly FramePump _pump;
     private readonly RunningApps _running = new();
@@ -116,7 +116,7 @@ internal sealed class DockApp : IDisposable
     public DockApp(AppConfig config, bool showWelcome)
     {
         _config = config;
-        _showWelcome = showWelcome;
+        _welcomePending = showWelcome;
         _window = new LayeredWindow(0, 0, 64, 64, "DayouDock");
         _window.MessageHandler = OnMessage;
         _window.Destroyed += () => Win32.PostQuitMessage(0);
@@ -659,8 +659,11 @@ internal sealed class DockApp : IDisposable
             // Aggressive also compacts the large-object heap and hands freed segments back to Windows.
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             Win32.SetProcessWorkingSetSize(Win32.GetCurrentProcess(), -1, -1);
-            if (_showWelcome)
+            using var self = System.Diagnostics.Process.GetCurrentProcess();
+            Log.Info($"trimmed: live {GC.GetTotalMemory(false) / 1048576.0:F1} MB, GC heap {GC.GetGCMemoryInfo().HeapSizeBytes / 1048576.0:F1} MB, private {self.PrivateMemorySize64 / 1048576.0:F1} MB, working set {self.WorkingSet64 / 1048576.0:F1} MB");
+            if (_welcomePending)
             {
+                _welcomePending = false;
                 _tray?.ShowBalloon("DayouDock 已启动", "右键点击程序坞或托盘图标，可以添加应用、调整位置和显示方式。把图标拖出程序坞即可移除。");
                 _config.FirstRunDone = true;
                 _config.Save();
@@ -1217,6 +1220,9 @@ internal sealed class DockApp : IDisposable
             _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = 0.34f, ShadowOffset = 12f, ShadowBlur = 28f },
             _wallpaperBlur, Quarter, transparentFill: false, origin);
     }
+
+    /// <summary>Hands back what something transient allocated (the app sheet, for one) a few seconds after it is done.</summary>
+    internal void TrimSoon() => Win32.SetTimer(_window.Handle, (nint)TimerId.Trim, 3000, 0);
 
     private void ShowPicker()
     {

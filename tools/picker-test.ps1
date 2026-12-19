@@ -56,7 +56,10 @@ try {
     $before = Get-Pinned $config
 
     $p = { param([string]$Name) "psnap:$out\$Name" }
-    Invoke-Dock @('--poke', 'picker', "wait:$SettleMs", (& $p 'p1-open'),
+    # The early pictures show how quickly what is in view is complete: the first opening has to read the app list
+    # first (and its log line says how long that took); the second opening should look finished at once.
+    Invoke-Dock @('--poke', 'picker', 'wait:1300', (& $p 'p0-first-open'),
+        "wait:$SettleMs", (& $p 'p1-open'),
         'pmove:150,175', 'wait:150', (& $p 'p2-hover'),
         'pdown:150,175', 'pup:150,175', 'wait:250', (& $p 'p3-pinned'),
         'pwheel:-360', 'wait:800', (& $p 'p4-scrolled'))
@@ -68,7 +71,7 @@ try {
     Invoke-Dock @('--poke', 'prclick:20,20', 'wait:900')
     "sheet shown after a right-click: $(Test-SheetShown)   (expected False)"
 
-    Invoke-Dock @('--poke', 'picker', 'wait:3000', (& $p 'p5-reopened'), 'prclick:20,20', 'wait:900')
+    Invoke-Dock @('--poke', 'picker', 'wait:250', (& $p 'p6-reopened-250ms'), 'wait:3000', (& $p 'p5-reopened'), 'prclick:20,20', 'wait:900')
     "sheet shown after reopening and a right-click: $(Test-SheetShown)   (expected False)"
 
     # Second pass without the hold: the sheet must dismiss itself once the pointer has left it.

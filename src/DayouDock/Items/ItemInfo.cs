@@ -213,7 +213,10 @@ internal static class ItemResolver
         try
         {
             var item = Win32.ShellItemFromParsingName<IShellItem>(parsingName);
-            return item.GetDisplayName(Win32.SIGDN_NORMALDISPLAY, out string name) == 0 ? name : null;
+            // Released here rather than left to the finalizer: the app sheet reads hundreds of these from a thread
+            // of its own, and objects made there should not wait for a thread that never runs a message loop.
+            try { return item.GetDisplayName(Win32.SIGDN_NORMALDISPLAY, out string name) == 0 ? name : null; }
+            finally { Marshal.ReleaseComObject(item); }
         }
         catch { return null; }
     }

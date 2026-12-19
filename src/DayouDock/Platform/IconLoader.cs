@@ -26,12 +26,18 @@ internal static unsafe class IconLoader
     {
         try
         {
+            // Released here rather than left to the finalizer: the app sheet reads hundreds of these from a thread
+            // of its own, and objects made there should not wait for a thread that never runs a message loop.
             var factory = Win32.ShellItemFromParsingName<IShellItemImageFactory>(parsingName);
-            int hr = factory.GetImage(new SIZE(size, size), SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, out nint hbm);
-            if (hr != 0 || hbm == 0) hr = factory.GetImage(new SIZE(size, size), SIIGBF_ICONONLY, out hbm);
-            if (hr != 0 || hbm == 0) return null;
-            try { return FromHBitmap(hbm); }
-            finally { Win32.DeleteObject(hbm); }
+            try
+            {
+                int hr = factory.GetImage(new SIZE(size, size), SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, out nint hbm);
+                if (hr != 0 || hbm == 0) hr = factory.GetImage(new SIZE(size, size), SIIGBF_ICONONLY, out hbm);
+                if (hr != 0 || hbm == 0) return null;
+                try { return FromHBitmap(hbm); }
+                finally { Win32.DeleteObject(hbm); }
+            }
+            finally { Marshal.ReleaseComObject(factory); }
         }
         catch (Exception ex)
         {
