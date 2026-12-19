@@ -42,6 +42,11 @@ internal static unsafe class Imaging
         float d = MathF.Min(radius * 2f, MathF.Min(r.Width, r.Height));
         var path = new GraphicsPath();
         path.StartFigure();
+        if (d <= 0f)
+        {
+            path.AddRectangle(r);   // no radius asked for (a bar that goes edge to edge): GDI+ has no arc of width zero
+            return path;
+        }
         path.AddArc(r.X, r.Y, d, d, 180, 90);
         path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
         path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);

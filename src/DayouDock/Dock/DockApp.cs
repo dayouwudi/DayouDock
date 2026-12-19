@@ -25,6 +25,7 @@ internal enum Cmd : uint
     MoreOpen, ItemToMore, ItemPinToMore,
     DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
+    TopBarToggle, HideTaskbar,
 }
 
 /// <summary>
@@ -100,6 +101,7 @@ internal sealed class DockApp : IDisposable
     private LayeredWindow? _sensor;
     private AppPicker? _picker;
     private readonly OwnDesktop _desktop;
+    private TopBar? _topBar;
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
     private bool _exitRequested;
@@ -181,6 +183,8 @@ internal sealed class DockApp : IDisposable
         Log.Info($"ready in {Log.MsSinceStart():F0} ms: {_visible.Count} items, window {_g.Window}, dpi {_m.Dpi}, mode {_config.ShowMode}, edge {_config.Edge}");
         // Our own desktop follows once the dock is up: painting a whole monitor must not hold the dock's first frame.
         Win32.PostMessageW(_window.Handle, WM_APP.DesktopApply, 0, 0);
+        Win32.PostMessageW(_window.Handle, WM_APP.TopBarApply, 0, 0);
+        ApplyTaskbarSetting();
     }
 
     /// <summary>
@@ -188,6 +192,12 @@ internal sealed class DockApp : IDisposable
     /// Windows shows. The glass and the pictures for development are made from it.
     /// </summary>
     private Wallpaper.Info CurrentWallpaper() => _desktop.Effective(Wallpaper.Query(_window.Handle));
+
+    private void ApplyTaskbarSetting()
+    {
+        // Asked for once here, and again whenever Explorer starts: Windows only remembers the setting from a proper sign-out.
+        if (_config.HideTaskbar && !Taskbar.AutoHides()) Taskbar.SetAutoHide(true);
+    }
 
     // ---------------------------------------------------------------- geometry & assets
 
@@ -404,6 +414,7 @@ internal sealed class DockApp : IDisposable
             return;
 
         var clock = Stopwatch.StartNew();
+        Bitmap? blurBefore = _wallpaperBlur;
         EnsureWallpaper(info, force);
         long rendered = clock.ElapsedMilliseconds;
         // Where the window sits inside the quarter-resolution monitor picture.
@@ -417,6 +428,8 @@ internal sealed class DockApp : IDisposable
         _glassPosition = info.Position;
         _glassPlate = _g.Plate;
         Log.Info($"glass rebuilt in {clock.ElapsedMilliseconds} ms (wallpaper {rendered}, material {clock.ElapsedMilliseconds - rendered})");
+        // The bar is glass from the same wallpaper: it is made anew when that was, not when only the plate moved.
+        if (!ReferenceEquals(blurBefore, _wallpaperBlur)) _topBar?.Refresh();
     }
 
     /// <summary>Decodes and blurs the wallpaper of the whole monitor, unless the cached one is still the right picture.</summary>
@@ -598,7 +611,8 @@ internal sealed class DockApp : IDisposable
         if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
         if (msg == WM_APP.Tray) { OnTray(wParam, lParam); return 0; }
         if (msg == WM_APP.DesktopApply) { _desktop.Apply(); return 0; }
-        if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); return 0; }
+        if (msg == WM_APP.TopBarApply) { ApplyTopBar(); return 0; }
+        if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
 
         switch (msg)
         {
@@ -774,6 +788,7 @@ internal sealed class DockApp : IDisposable
         _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontLatin = null; _fontCjk = null;
         RefreshLayout();
         _desktop.Apply();   // the monitors moved, or there are more of them now
+        ApplyTopBar();      // the bar follows the monitor
         _pump.RequestFrame();
     }
 
@@ -1381,7 +1396,51 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>Opens a folder, file or settings page the way a click on it does.</summary>
-    private static void LaunchTarget(string target) => LaunchInfo(new ItemInfo { Target = target, Name = target, Key = target });
+    internal static void OpenSettingsPage(string target) => LaunchInfo(new ItemInfo { Target = target, Name = target, Key = target });
+
+    // ---------------------------------------------------------------- the top bar
+
+    /// <summary>Brings the bar along the top edge up, or takes it away, to match the configuration.</summary>
+    private void ApplyTopBar()
+    {
+        _topBar?.Dispose();
+        _topBar = null;
+        if (!_config.TopBar.Enabled) return;
+        _topBar = new TopBar(this, _monitorArea) { MenuRequested = ShowTopBarMenu };
+    }
+
+    /// <summary>The frosted strip the bar is made of: the blurred wallpaper from under it, tinted the way the dock's glass is.</summary>
+    internal Bitmap BuildTopBarBackground(Rectangle bounds)
+    {
+        // The dock's blurred wallpaper as it is: the bar is told to make itself anew whenever that changes. Asking
+        // Windows for the wallpaper again here would cost a tenth of a second while Explorer is busy elsewhere.
+        if (_wallpaperBlur is not { } blur) return GlassBackground.Build(bounds.Size, new RectangleF(0, 0, bounds.Width, bounds.Height), _m.Dpi,
+            _style with { CornerRadius = 0, ShadowOpacity = 0, ShadowOffset = 0, ShadowBlur = 0 }, null, Quarter, transparentFill: false);
+        // Only the part of the blurred monitor that lies under the bar is handed on.
+        var origin = new Point(
+            (int)MathF.Round((bounds.X - _blurArea.X) * Quarter),
+            (int)MathF.Round((bounds.Y - _blurArea.Y) * Quarter));
+        var under = new Rectangle(origin.X, origin.Y, (int)MathF.Ceiling(bounds.Width * Quarter) + 1, (int)MathF.Ceiling(bounds.Height * Quarter) + 1);
+        under.Intersect(new Rectangle(0, 0, blur.Width, blur.Height));
+        using var part = blur.Clone(under, blur.PixelFormat);
+        // No rounded corner and no shadow: a bar goes edge to edge.
+        GlassStyle style = _style with { CornerRadius = 0, ShadowOpacity = 0, ShadowOffset = 0, ShadowBlur = 0 };
+        return GlassBackground.Build(bounds.Size, new RectangleF(0, 0, bounds.Width, bounds.Height), _m.Dpi, style,
+            part, Quarter, transparentFill: false, Point.Empty);
+    }
+
+    /// <summary>The menu of the top bar. As with our desktop, the dock's window hosts it.</summary>
+    private void ShowTopBarMenu(Point at)
+    {
+        using var menu = new MenuBuilder();
+        menu.Item(Cmd.TopBarToggle, "显示顶栏", isChecked: true);
+        menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
+        menu.Separator();
+        menu.Submenu("设置", AppendSettings);
+        menu.Separator();
+        menu.Item(Cmd.Exit, "退出 DayouDock");
+        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
 
     // ---------------------------------------------------------------- kept apps & the sheets
 
@@ -1461,6 +1520,9 @@ internal sealed class DockApp : IDisposable
     }
 
     internal bool DarkTheme => _style.Dark;
+
+    /// <summary>Scale from DIPs to pixels on the dock's screen.</summary>
+    internal float Dpi => _m.Dpi;
 
     /// <summary>The screen the dock is on, without the taskbar; and the dock's own window rectangle.</summary>
     internal Rectangle WorkArea => _workArea;
@@ -1566,6 +1628,8 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.AddFile, "添加文件或快捷方式…");
         menu.Separator();
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: _config.Desktop.Enabled);
+        menu.Item(Cmd.TopBarToggle, "显示顶栏", isChecked: _config.TopBar.Enabled);
+        menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
         AppendSettings(menu);
         menu.Separator();
         menu.Item(Cmd.Exit, "退出 DayouDock");
@@ -1656,9 +1720,20 @@ internal sealed class DockApp : IDisposable
                 _config.Save();
                 DesktopChanged();
                 break;
-            case Cmd.DesktopFolder: LaunchTarget(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); break;
-            case Cmd.DesktopDisplaySettings: LaunchTarget("ms-settings:display"); break;
-            case Cmd.DesktopPersonalize: LaunchTarget("ms-settings:personalization"); break;
+            case Cmd.DesktopFolder: OpenSettingsPage(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); break;
+            case Cmd.DesktopDisplaySettings: OpenSettingsPage("ms-settings:display"); break;
+            case Cmd.DesktopPersonalize: OpenSettingsPage("ms-settings:personalization"); break;
+            case Cmd.TopBarToggle:
+                _config.TopBar.Enabled = !_config.TopBar.Enabled;
+                _config.Save();
+                ApplyTopBar();
+                break;
+            case Cmd.HideTaskbar:
+                bool hide = !Taskbar.AutoHides();
+                Taskbar.SetAutoHide(hide);
+                _config.HideTaskbar = hide;
+                _config.Save();
+                break;
             case Cmd.ItemShowInFolder when item is not null:
                 var sei = new SHELLEXECUTEINFO
                 {
@@ -1704,6 +1779,7 @@ internal sealed class DockApp : IDisposable
         _pump.Dispose();
         _picker?.Dispose();
         _sensor?.Dispose();
+        _topBar?.Dispose();   // gives the strip along the top edge back to the windows
         _desktop.Dispose();   // the Windows desktop is showing again from here on
         _window.Dispose();
     }
@@ -1758,6 +1834,7 @@ internal sealed class DockApp : IDisposable
         foreach (DockItem item in _more) item.Dispose();
         _moreEntry?.Dispose();
         foreach (DockItem item in _runningItems.Values) item.Dispose();
+        _topBar?.Dispose();
         _desktop.Dispose();
         _glass?.Dispose();
         _wallpaperBlur?.Dispose();

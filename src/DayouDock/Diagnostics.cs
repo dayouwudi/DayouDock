@@ -14,10 +14,10 @@ namespace DayouDock;
 /// </summary>
 internal static class Diagnostics
 {
-    public static int Snapshot(string prefix, bool picker = false)
+    public static int Snapshot(string prefix, bool picker = false, string windowTitle = "DayouDock")
     {
-        nint hwnd = Win32.FindWindowW(Win32.DockWindowClass, picker ? "DayouDock.Picker" : "DayouDock");
-        if (hwnd == 0) return Fail("DayouDock is not running.");
+        nint hwnd = Win32.FindWindowW(Win32.DockWindowClass, picker ? "DayouDock.Picker" : windowTitle);
+        if (hwnd == 0) return Fail($"{(picker ? "The app sheet" : windowTitle)} is not showing.");
         return RequestPicture(hwnd, Path.GetFullPath(prefix)) ? 0 : Fail("the running DayouDock did not answer.");
     }
 
@@ -42,7 +42,8 @@ internal static class Diagnostics
     /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the add-apps sheet)
     /// more (open the more-apps sheet)  zorder (print the visible top-level windows, front first).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
-    /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
+    /// plus pwheel:delta, to our own desktop when it starts with "d" (dclick, drclick; screen coordinates), and to the
+    /// top bar when it starts with "t" (tclick, trclick). Coordinates are window pixels unless said otherwise.
     /// </summary>
     public static int Poke(string[] actions)
     {
@@ -104,6 +105,14 @@ internal static class Diagnostics
                 nint desktop = Win32.FindWindowW(DesktopWindow.ClassName, null);
                 if (desktop == 0) return Fail("our own desktop is not showing.");
                 PostMouse(desktop, verb[1..], x, y, lParam);
+                continue;
+            }
+            if (verb is "tclick" or "trclick")
+            {
+                // A click on the top bar (which must be showing), in window pixels.
+                nint bar = Win32.FindWindowW(Win32.DockWindowClass, TopBar.WindowTitle);
+                if (bar == 0) return Fail("the top bar is not showing.");
+                PostMouse(bar, verb[1..], x, y, lParam);
                 continue;
             }
             switch (verb)
