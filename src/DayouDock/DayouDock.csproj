@@ -25,6 +25,8 @@
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <InvariantGlobalization>true</InvariantGlobalization>
     <DebugType>embedded</DebugType>
+    <!-- What the Start menu, Explorer and the taskbar show. Made from the tray icon's drawing by the make-icon development aid. -->
+    <ApplicationIcon>Assets\DayouDock.ico</ApplicationIcon>
     <Version>0.1.0</Version>
   </PropertyGroup>
 

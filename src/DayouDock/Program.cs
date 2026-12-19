@@ -17,8 +17,6 @@ internal static class Program
             return Spike.SpikeRunner.Run(args[1..]);
         if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot"))
             return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot");
-        if (args.Length > 1 && args[0] == "--topbar-snapshot")
-            return Diagnostics.Snapshot(args[1], windowTitle: TopBar.WindowTitle);
         if (args.Length > 1 && args[0] == "--poke")
             return Diagnostics.Poke(args[1..]);
         if (args.Length > 2 && args[0] == "--launch")
@@ -92,6 +90,15 @@ internal static class Program
             return 0;
         }
 
+        if (args.Length > 2 && args[0] == "--make-icon")
+        {
+            // Development aid: write the program's icon file (and a picture of its sizes to judge them by) from the
+            // tray icon's drawing. The icon file belongs to the source tree and is compiled into DayouDock.exe.
+            AppIcon.WriteIco(args[1]);
+            AppIcon.WritePreview(args[2]);
+            Console.WriteLine($"icon written to {args[1]}, preview to {args[2]}");
+            return 0;
+        }
         if (args.Length > 1 && (args[0] == "--preview" || args[0] == "--picker-preview" || args[0] == "--more-preview"))
         {
             // Development aid: build everything off-screen, save a picture, exit. Does not need a visible desktop, and
@@ -111,7 +118,14 @@ internal static class Program
         Log.Init(AppConfig.LogPath);
         Log.Info($"startup: {Log.MsSinceStart():F0} ms at the managed entry point");
         using var single = new Mutex(initiallyOwned: true, @"Local\DayouDock.SingleInstance", out bool firstInstance);
-        if (!firstInstance) return 0;   // already running: quietly step aside
+        if (!firstInstance)
+        {
+            // Already running: it is asked to show the dock, which is what someone who starts DayouDock again from
+            // the Start menu wants to see. This second process then leaves without a window.
+            nint dock = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock");
+            if (dock != 0) Win32.PostMessageW(dock, WM_APP.ShowDock, 0, 0);
+            return 0;
+        }
 
         try
         {
@@ -122,6 +136,8 @@ internal static class Program
 
             using var app = new DockApp(config, showWelcome: firstRun);
             app.Start();
+            // The Start menu gets its "DayouDock" entry, so that the dock can be started by hand once it has been ended.
+            StartMenu.EnsureShortcut();
             Log.Info($"working set {Environment.WorkingSet / 1048576.0:F1} MB at start");
             return Win32.MessageLoop();
         }

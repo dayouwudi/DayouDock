@@ -26,12 +26,6 @@ public sealed class DesktopSettings
     public WallpaperFit Fit { get; set; } = WallpaperFit.Fill;
 }
 
-public sealed class TopBarSettings
-{
-    /// <summary>The bar along the top edge of the screen: time, date, battery, network.</summary>
-    public bool Enabled { get; set; } = true;
-}
-
 public sealed class PinnedItem
 {
     /// <summary>Path, shortcut, URL, or shell parsing name (shell:…, ms-settings:…) to launch.</summary>
@@ -58,8 +52,7 @@ public sealed partial class AppConfig
     public bool FirstRunDone { get; set; }
     public List<PinnedItem> Pinned { get; set; } = new();
     public DesktopSettings Desktop { get; set; } = new();
-    public TopBarSettings TopBar { get; set; } = new();
-    /// <summary>The Windows taskbar hides until the pointer touches the bottom edge of the screen (our top bar takes its place).</summary>
+    /// <summary>The Windows taskbar hides until the pointer touches the bottom edge of the screen, leaving the screen to the dock.</summary>
     public bool HideTaskbar { get; set; } = true;
 
     public static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DayouDock");

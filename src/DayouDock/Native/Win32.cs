@@ -111,13 +111,6 @@ internal struct WINDOWCOMPOSITIONATTRIBDATA { public int Attrib; public nint Dat
 internal struct APPBARDATA { public int cbSize; public nint hWnd; public uint uCallbackMessage, uEdge; public RECT rc; public nint lParam; }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct SYSTEM_POWER_STATUS
-{
-    public byte ACLineStatus, BatteryFlag, BatteryLifePercent, Reserved;
-    public int BatteryLifeTime, BatteryFullLifeTime;
-}
-
-[StructLayout(LayoutKind.Sequential)]
 internal unsafe struct PAINTSTRUCT
 {
     public nint hdc;
@@ -168,9 +161,7 @@ internal static class WM_APP
     public const uint DesktopOrder = 0x800A; // put our desktop back in its place in the order of windows
     public const uint DesktopApply = 0x800B; // show, hide or update our own desktop (deferred, so it never delays the dock's first frame)
     public const uint DesktopPicture = 0x800C; // a desktop window's picture, rendered on a thread
-    public const uint AppBar = 0x800D;        // what Windows tells an application desktop toolbar (the top bar)
-    public const uint TopBarApply = 0x800E;   // show or take away the top bar, to match the configuration
-    public const uint TopBarRefresh = 0x800F; // the network changed: draw the top bar again
+    public const uint ShowDock = 0x800D;        // a second start of DayouDock: show the dock, as the tray menu does
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>
@@ -355,9 +346,6 @@ internal static partial class Win32
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     internal static extern bool SetProcessWorkingSetSize(nint hProcess, nint min, nint max);
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    internal static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
 
     // --- dwmapi ---
     [DllImport("dwmapi.dll", ExactSpelling = true)]

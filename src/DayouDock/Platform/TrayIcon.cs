@@ -63,8 +63,8 @@ internal sealed class TrayIcon : IDisposable
         Win32.Shell_NotifyIconW(Win32.NIM_MODIFY, ref data);
     }
 
-    /// <summary>A rounded glass tile with a small dock bar inside.</summary>
-    private static Bitmap DrawGlyph(int size)
+    /// <summary>A rounded glass tile with a small dock bar inside, drawn four times as large as asked.</summary>
+    internal static Bitmap DrawGlyph(int size)
     {
         var bitmap = new Bitmap(size * 4, size * 4, PixelFormat.Format32bppPArgb);
         using var g = Graphics.FromImage(bitmap);

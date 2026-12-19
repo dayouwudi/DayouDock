@@ -1,4 +1,7 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using Microsoft.Win32;
+using DayouDock.Native;
 
 namespace DayouDock.Platform;
 
@@ -25,6 +28,49 @@ internal static class AutoStart
         else
         {
             key.DeleteValue(ValueName, throwOnMissingValue: false);
+        }
+    }
+}
+
+/// <summary>Puts DayouDock into the user's Start menu, where it can be started by hand once it has been ended.</summary>
+internal static class StartMenu
+{
+    private static readonly Guid ShellLinkClass = new("00021401-0000-0000-C000-000000000046");
+
+    /// <summary>
+    /// Points the Start menu's "DayouDock" entry at this program. A file in the user's own Start menu folder, no admin
+    /// rights; made again only when it is missing or leads to another copy. Never throws.
+    /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "COM class activation: the runtime calls CoCreateInstance, no constructor metadata is involved.")]
+    public static void EnsureShortcut()
+    {
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            if (exe is null || !File.Exists(exe)) return;
+            string link = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "DayouDock.lnk");
+            var file = (IPersistFile)Activator.CreateInstance(Type.GetTypeFromCLSID(ShellLinkClass)!)!;
+            try
+            {
+                var shellLink = (IShellLinkW)file;
+                if (File.Exists(link))
+                {
+                    file.Load(link, 0 /* STGM_READ */);
+                    var target = new StringBuilder(1024);
+                    shellLink.GetPath(target, target.Capacity, 0, 0);
+                    if (string.Equals(target.ToString(), exe, StringComparison.OrdinalIgnoreCase)) return;
+                }
+                // The icon is left to the program itself: the shortcut shows whatever DayouDock.exe carries.
+                shellLink.SetPath(exe);
+                shellLink.SetDescription("DayouDock");
+                file.Save(link, true);
+                Log.Info($"start menu: the DayouDock entry now points at {exe}");
+            }
+            finally { System.Runtime.InteropServices.Marshal.ReleaseComObject(file); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or InvalidCastException)
+        {
+            Log.Warn($"start menu: the entry could not be made: {ex.Message}");
         }
     }
 }

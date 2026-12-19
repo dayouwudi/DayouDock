@@ -25,7 +25,7 @@ internal enum Cmd : uint
     MoreOpen, ItemToMore, ItemPinToMore,
     DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
-    TopBarToggle, HideTaskbar,
+    HideTaskbar,
 }
 
 /// <summary>
@@ -44,6 +44,9 @@ internal sealed class DockApp : IDisposable
     private const int DragThreshold = 4;                     // pixels before a press becomes a drag
     private const int LaunchTimeoutMs = 2200;
     private const int PeekHoldMs = 320;
+    private const int WireHoldMs = 600;                      // after the pointer left the screen edge: time to cross the strip the taskbar slides into
+    private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start): time enough to reach it
+    private const int EdgePollMs = 150;                      // only while the pointer rests on the edge wire: is it still there?
     private const int RescanDebounceMs = 70;
     private const int OverlapDebounceMs = 160;               // window drags arrive in bursts; check overlap less often
     private const int GlassPad = 80;                         // wallpaper margin sampled around the window
@@ -52,7 +55,7 @@ internal sealed class DockApp : IDisposable
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
 
-    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, LaunchBase = 1000 }
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, Edge = 4, LaunchBase = 1000 }
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -102,7 +105,6 @@ internal sealed class DockApp : IDisposable
     private LayeredWindow? _sensor;
     private AppPicker? _picker;
     private readonly OwnDesktop _desktop;
-    private TopBar? _topBar;
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
     private bool _exitRequested;
@@ -120,6 +122,7 @@ internal sealed class DockApp : IDisposable
 
     // Visibility state
     private bool _overlap, _peeking;
+    private nint _edgeForeground;   // the front window when the pointer touched the edge wire
     private float _slide = 1f, _slideTarget = 1f;    // 0 = fully in, 1 = fully out
     private double _lastFrame;
     private int _frames;                              // frames rendered so far (diagnostics)
@@ -184,8 +187,10 @@ internal sealed class DockApp : IDisposable
         Log.Info($"ready in {Log.MsSinceStart():F0} ms: {_visible.Count} items, window {_g.Window}, dpi {_m.Dpi}, mode {_config.ShowMode}, edge {_config.Edge}");
         // Our own desktop follows once the dock is up: painting a whole monitor must not hold the dock's first frame.
         Win32.PostMessageW(_window.Handle, WM_APP.DesktopApply, 0, 0);
-        Win32.PostMessageW(_window.Handle, WM_APP.TopBarApply, 0, 0);
         ApplyTaskbarSetting();
+        // Started where a window covers the dock (from the Start menu, say): the dock shows itself for a moment, so
+        // that it is seen to be running.
+        if (_overlap) ShowDockBriefly();
     }
 
     /// <summary>
@@ -416,7 +421,6 @@ internal sealed class DockApp : IDisposable
             return;
 
         var clock = Stopwatch.StartNew();
-        Bitmap? blurBefore = _wallpaperBlur;
         EnsureWallpaper(info, force);
         long rendered = clock.ElapsedMilliseconds;
         // Where the window sits inside the quarter-resolution monitor picture.
@@ -430,8 +434,6 @@ internal sealed class DockApp : IDisposable
         _glassPosition = info.Position;
         _glassPlate = _g.Plate;
         Log.Info($"glass rebuilt in {clock.ElapsedMilliseconds} ms (wallpaper {rendered}, material {clock.ElapsedMilliseconds - rendered})");
-        // The bar is glass from the same wallpaper: it is made anew when that was, not when only the plate moved.
-        if (!ReferenceEquals(blurBefore, _wallpaperBlur)) _topBar?.Refresh();
     }
 
     /// <summary>Decodes and blurs the wallpaper of the whole monitor, unless the cached one is still the right picture.</summary>
@@ -606,7 +608,35 @@ internal sealed class DockApp : IDisposable
         _pump.RequestFrame();
     }
 
-    private void ArmPeekTimer() => Win32.SetTimer(_window.Handle, (nint)TimerId.Peek, PeekHoldMs, 0);
+    /// <param name="holdMs">How long the dock stays out when the pointer does not come into it.</param>
+    private void ArmPeekTimer(int holdMs = PeekHoldMs) => Win32.SetTimer(_window.Handle, (nint)TimerId.Peek, (uint)holdMs, 0);
+
+    /// <summary>
+    /// The dock comes out although a window covers it (or the mode is edge hiding): asked for from the tray, or because
+    /// DayouDock was started again. It goes back after a while unless the pointer has come into it.
+    /// </summary>
+    private void ShowDockBriefly()
+    {
+        _peeking = true;
+        UpdateVisibility();
+        ArmPeekTimer(ShowHoldMs);
+    }
+
+    /// <summary>
+    /// Whether the pointer is on the stretch of the screen's edge that the wire covers. With a taskbar that hides itself
+    /// along that edge, the pointer resting there has brought the taskbar out over the wire: it is still "on the edge".
+    /// </summary>
+    private bool PointerOnTheEdge()
+    {
+        Win32.GetCursorPos(out POINT p);
+        Rectangle wire = _sensor!.Bounds;
+        return _config.Edge switch
+        {
+            DockEdge.Left => p.X <= wire.Right && p.Y >= wire.Top && p.Y < wire.Bottom,
+            DockEdge.Right => p.X >= wire.Left && p.Y >= wire.Top && p.Y < wire.Bottom,
+            _ => p.Y >= wire.Top && p.X >= wire.Left && p.X < wire.Right,
+        };
+    }
 
     // ---------------------------------------------------------------- messages
 
@@ -619,7 +649,8 @@ internal sealed class DockApp : IDisposable
         if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
         if (msg == WM_APP.Tray) { OnTray(wParam, lParam); return 0; }
         if (msg == WM_APP.DesktopApply) { _desktop.Apply(); return 0; }
-        if (msg == WM_APP.TopBarApply) { ApplyTopBar(); return 0; }
+        // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
+        if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
 
         switch (msg)
@@ -694,11 +725,16 @@ internal sealed class DockApp : IDisposable
         switch (msg)
         {
             case WM.MOUSEMOVE:
+                // The pointer touched the wire along the screen's edge. The dock sits a taskbar's height above it, so
+                // the pointer is not in the dock: the dock stays out for as long as the pointer rests on the edge.
                 if (!_peeking) { _peeking = true; UpdateVisibility(); }
-                ArmPeekTimer();
+                Win32.KillTimer(_window.Handle, (nint)TimerId.Peek);
+                Win32.SetTimer(_window.Handle, (nint)TimerId.Edge, EdgePollMs, 0);
+                _edgeForeground = Win32.GetForegroundWindow();
                 return 0;
             case WM.MOUSELEAVE:
-                ArmPeekTimer();
+                // Not used: the taskbar sliding out over the wire makes the pointer "leave" although it did not move.
+                // The edge timer (see OnTimer) is what tells when the pointer is really off the edge.
                 return 0;
         }
         return null;
@@ -717,9 +753,7 @@ internal sealed class DockApp : IDisposable
             case Win32.NIN_SELECT:
             case Win32.NIN_KEYSELECT:
             case WM.LBUTTONUP:
-                _peeking = true;
-                UpdateVisibility();
-                ArmPeekTimer();
+                ShowDockBriefly();
                 break;
         }
     }
@@ -737,6 +771,15 @@ internal sealed class DockApp : IDisposable
         {
             Win32.KillTimer(hwnd, id);
             if (!_mouseInside) { _peeking = false; UpdateVisibility(); }
+        }
+        else if (id == (int)TimerId.Edge)
+        {
+            // On the edge wire, or in the dock: the dock stays out, and the pointer is asked again shortly. Another
+            // window coming to the front (the Start menu, say) ends it: the dock must not lie over that.
+            if (Win32.GetForegroundWindow() == _edgeForeground && (PointerOnTheEdge() || _mouseInside)) return;
+            // Off the edge: the dock goes back in a moment, unless the pointer reaches it.
+            Win32.KillTimer(hwnd, id);
+            ArmPeekTimer(WireHoldMs);
         }
         else if (id == (int)TimerId.Trim)
         {
@@ -796,7 +839,6 @@ internal sealed class DockApp : IDisposable
         _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontLatin = null; _fontCjk = null;
         RefreshLayout();
         _desktop.Apply();   // the monitors moved, or there are more of them now
-        ApplyTopBar();      // the bar follows the monitor
         _pump.RequestFrame();
     }
 
@@ -812,6 +854,7 @@ internal sealed class DockApp : IDisposable
         {
             _mouseInside = true;
             Win32.KillTimer(_window.Handle, (nint)TimerId.Peek);
+            Win32.KillTimer(_window.Handle, (nint)TimerId.Edge);
         }
         if (_pressed && !_dragging && MathF.Abs(p.X - _pressPoint.X) + MathF.Abs(p.Y - _pressPoint.Y) >= DragThreshold) BeginDrag();
 
@@ -1406,50 +1449,6 @@ internal sealed class DockApp : IDisposable
     /// <summary>Opens a folder, file or settings page the way a click on it does.</summary>
     internal static void OpenSettingsPage(string target) => LaunchInfo(new ItemInfo { Target = target, Name = target, Key = target });
 
-    // ---------------------------------------------------------------- the top bar
-
-    /// <summary>Brings the bar along the top edge up, or takes it away, to match the configuration.</summary>
-    private void ApplyTopBar()
-    {
-        _topBar?.Dispose();
-        _topBar = null;
-        if (!_config.TopBar.Enabled) return;
-        _topBar = new TopBar(this, _monitorArea) { MenuRequested = ShowTopBarMenu };
-    }
-
-    /// <summary>The frosted strip the bar is made of: the blurred wallpaper from under it, tinted the way the dock's glass is.</summary>
-    internal Bitmap BuildTopBarBackground(Rectangle bounds)
-    {
-        // The dock's blurred wallpaper as it is: the bar is told to make itself anew whenever that changes. Asking
-        // Windows for the wallpaper again here would cost a tenth of a second while Explorer is busy elsewhere.
-        if (_wallpaperBlur is not { } blur) return GlassBackground.Build(bounds.Size, new RectangleF(0, 0, bounds.Width, bounds.Height), _m.Dpi,
-            _style with { CornerRadius = 0, ShadowOpacity = 0, ShadowOffset = 0, ShadowBlur = 0 }, null, Quarter, transparentFill: false);
-        // Only the part of the blurred monitor that lies under the bar is handed on.
-        var origin = new Point(
-            (int)MathF.Round((bounds.X - _blurArea.X) * Quarter),
-            (int)MathF.Round((bounds.Y - _blurArea.Y) * Quarter));
-        var under = new Rectangle(origin.X, origin.Y, (int)MathF.Ceiling(bounds.Width * Quarter) + 1, (int)MathF.Ceiling(bounds.Height * Quarter) + 1);
-        under.Intersect(new Rectangle(0, 0, blur.Width, blur.Height));
-        using var part = blur.Clone(under, blur.PixelFormat);
-        // No rounded corner and no shadow: a bar goes edge to edge.
-        GlassStyle style = _style with { CornerRadius = 0, ShadowOpacity = 0, ShadowOffset = 0, ShadowBlur = 0 };
-        return GlassBackground.Build(bounds.Size, new RectangleF(0, 0, bounds.Width, bounds.Height), _m.Dpi, style,
-            part, Quarter, transparentFill: false, Point.Empty);
-    }
-
-    /// <summary>The menu of the top bar. As with our desktop, the dock's window hosts it.</summary>
-    private void ShowTopBarMenu(Point at)
-    {
-        using var menu = new MenuBuilder();
-        menu.Item(Cmd.TopBarToggle, "显示顶栏", isChecked: true);
-        menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
-        menu.Separator();
-        menu.Submenu("设置", AppendSettings);
-        menu.Separator();
-        menu.Item(Cmd.Exit, "退出 DayouDock");
-        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
-    }
-
     // ---------------------------------------------------------------- kept apps & the sheets
 
     /// <summary>
@@ -1636,7 +1635,6 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.AddFile, "添加文件或快捷方式…");
         menu.Separator();
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: _config.Desktop.Enabled);
-        menu.Item(Cmd.TopBarToggle, "显示顶栏", isChecked: _config.TopBar.Enabled);
         menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
         AppendSettings(menu);
         menu.Separator();
@@ -1678,7 +1676,7 @@ internal sealed class DockApp : IDisposable
     {
         switch (cmd)
         {
-            case Cmd.ShowDock: _peeking = true; UpdateVisibility(); ArmPeekTimer(); break;
+            case Cmd.ShowDock: ShowDockBriefly(); break;
             case Cmd.AddApp: ShowPicker(); break;
             case Cmd.AddFolder: AddPicked(folders: true); break;
             case Cmd.AddFile: AddPicked(folders: false); break;
@@ -1731,11 +1729,6 @@ internal sealed class DockApp : IDisposable
             case Cmd.DesktopFolder: OpenSettingsPage(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); break;
             case Cmd.DesktopDisplaySettings: OpenSettingsPage("ms-settings:display"); break;
             case Cmd.DesktopPersonalize: OpenSettingsPage("ms-settings:personalization"); break;
-            case Cmd.TopBarToggle:
-                _config.TopBar.Enabled = !_config.TopBar.Enabled;
-                _config.Save();
-                ApplyTopBar();
-                break;
             case Cmd.HideTaskbar:
                 bool hide = !Taskbar.AutoHides();
                 Taskbar.SetAutoHide(hide);
@@ -1787,7 +1780,6 @@ internal sealed class DockApp : IDisposable
         _pump.Dispose();
         _picker?.Dispose();
         _sensor?.Dispose();
-        _topBar?.Dispose();   // gives the strip along the top edge back to the windows
         _desktop.Dispose();   // the Windows desktop is showing again from here on
         _window.Dispose();
     }
@@ -1842,7 +1834,6 @@ internal sealed class DockApp : IDisposable
         foreach (DockItem item in _more) item.Dispose();
         _moreEntry?.Dispose();
         foreach (DockItem item in _runningItems.Values) item.Dispose();
-        _topBar?.Dispose();
         _desktop.Dispose();
         _glass?.Dispose();
         _wallpaperBlur?.Dispose();
