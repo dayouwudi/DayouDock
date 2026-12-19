@@ -1,0 +1,111 @@
+using System.Runtime.InteropServices;
+using DayouDock.Native;
+
+namespace DayouDock;
+
+/// <summary>
+/// Development aids that talk to a running DayouDock: request a picture of its surface, or feed it
+/// synthetic mouse messages. Both only use ordinary window messages, so the dock needs no extra
+/// permissions and gains nothing an outside process could abuse at runtime.
+/// </summary>
+internal static class Diagnostics
+{
+    public static int Snapshot(string prefix, bool picker = false)
+    {
+        nint hwnd = Win32.FindWindowW(Win32.DockWindowClass, picker ? "DayouDock.Picker" : "DayouDock");
+        if (hwnd == 0) return Fail("DayouDock is not running.");
+        return RequestPicture(hwnd, Path.GetFullPath(prefix)) ? 0 : Fail("the running DayouDock did not answer.");
+    }
+
+    /// <summary>Asks a DayouDock window to save a picture of its surface; blocks until it has. Never throws.</summary>
+    private static bool RequestPicture(nint hwnd, string prefix)
+    {
+        nint text = 0;
+        try
+        {
+            text = Marshal.StringToHGlobalUni(prefix);
+            var data = new COPYDATASTRUCT { dwData = 1, cbData = (prefix.Length + 1) * 2, lpData = text };
+            return Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 15000, out _) != 0;
+        }
+        catch (Exception ex)
+        {
+            return Fail($"picture request failed: {ex.GetType().Name}: {ex.Message}") == 0;
+        }
+        finally { if (text != 0) Marshal.FreeHGlobal(text); }
+    }
+
+    /// <summary>
+    /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the "add apps" sheet).
+    /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
+    /// plus pwheel:delta. Coordinates are window pixels.
+    /// </summary>
+    public static int Poke(string[] actions)
+    {
+        nint hwnd = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock");
+        if (hwnd == 0) return Fail("DayouDock is not running.");
+        foreach (string action in actions)
+        {
+            int colon = action.IndexOf(':');
+            string verb = colon < 0 ? action : action[..colon];
+            string argument = colon < 0 ? "" : action[(colon + 1)..];
+            string[] parts = argument.Split(',');
+            int x = parts.Length > 0 && int.TryParse(parts[0], out int px) ? px : 0;
+            int y = parts.Length > 1 && int.TryParse(parts[1], out int py) ? py : 0;
+            nint lParam = (nint)(uint)(ushort)x | ((nint)(uint)(ushort)y << 16);
+            if (verb == "picker") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, 0, 0); continue; }
+            if (verb == "psnap")
+            {
+                // Picture of the sheet, taken before the next action runs (so the sequence is not split by process start-up).
+                nint sheetForPicture = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Picker");
+                if (sheetForPicture == 0 || !RequestPicture(sheetForPicture, Path.GetFullPath(argument))) return Fail("the add-apps sheet did not answer.");
+                continue;
+            }
+            if (verb == "pwheel")
+            {
+                nint sheetForWheel = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Picker");
+                if (sheetForWheel == 0) return Fail("the add-apps sheet is not open.");
+                short delta = short.TryParse(argument, out short d) ? d : (short)0;
+                Win32.PostMessageW(sheetForWheel, WM.MOUSEWHEEL, 0, (nint)(ushort)delta << 16);
+                continue;
+            }
+            if ("pmove,pdown,pup,prclick,pleave".Contains(verb))
+            {
+                // The same mouse action, addressed to the sheet (which must be open).
+                nint sheet = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Picker");
+                if (sheet == 0) return Fail("the add-apps sheet is not open.");
+                PostMouse(sheet, verb[1..], x, y, lParam);
+                continue;
+            }
+            switch (verb)
+            {
+                case "move": Win32.PostMessageW(hwnd, WM.MOUSEMOVE, 0, lParam); break;
+                case "down": Win32.PostMessageW(hwnd, WM.LBUTTONDOWN, 1, lParam); break;
+                case "up": Win32.PostMessageW(hwnd, WM.LBUTTONUP, 0, lParam); break;
+                case "rclick": Win32.PostMessageW(hwnd, WM.RBUTTONUP, 0, lParam); break;
+                case "leave": Win32.PostMessageW(hwnd, WM.MOUSELEAVE, 0, 0); break;
+                case "wait": Thread.Sleep(int.TryParse(argument, out int ms) ? Math.Clamp(ms, 0, 60000) : 0); break;
+                default: return Fail($"unknown action '{action}'.");
+            }
+        }
+        return 0;
+    }
+
+    private static void PostMouse(nint window, string verb, int x, int y, nint lParam)
+    {
+        switch (verb)
+        {
+            case "move": Win32.PostMessageW(window, WM.MOUSEMOVE, 0, lParam); break;
+            case "down": Win32.PostMessageW(window, WM.LBUTTONDOWN, 1, lParam); break;
+            case "up": Win32.PostMessageW(window, WM.LBUTTONUP, 0, lParam); break;
+            case "rclick": Win32.PostMessageW(window, WM.RBUTTONUP, 0, lParam); break;
+            case "leave": Win32.PostMessageW(window, WM.MOUSELEAVE, 0, 0); break;
+        }
+    }
+
+    private static int Fail(string message)
+    {
+        try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "glassdock-diagnostics.log"), $"{DateTime.Now:HH:mm:ss} {message}{Environment.NewLine}"); } catch { }
+        Console.Error.WriteLine(message);
+        return 2;
+    }
+}

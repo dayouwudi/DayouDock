@@ -1,0 +1,110 @@
+using DayouDock.Config;
+using DayouDock.Dock;
+using DayouDock.Native;
+using DayouDock.Platform;
+
+namespace DayouDock;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        // Per-monitor v2 DPI awareness (the published exe also declares this in its manifest).
+        Win32.SetProcessDpiAwarenessContext(-4);
+
+        if (args.Length > 0 && args[0] == "--spike")
+            return Spike.SpikeRunner.Run(args[1..]);
+        if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot"))
+            return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot");
+        if (args.Length > 1 && args[0] == "--poke")
+            return Diagnostics.Poke(args[1..]);
+        if (args.Length > 2 && args[0] == "--launch")
+        {
+            // Development aid: launch a target exactly the way a click on the dock does, and record the outcome.
+            var sei = new SHELLEXECUTEINFO
+            {
+                cbSize = System.Runtime.InteropServices.Marshal.SizeOf<SHELLEXECUTEINFO>(),
+                fMask = Win32.SEE_MASK_NOASYNC,
+                lpVerb = null,
+                lpFile = args[1],
+                nShow = Win32.SW_SHOWNORMAL,
+            };
+            bool ok = Win32.ShellExecuteExW(ref sei);
+            File.WriteAllText(args[2], $"{(ok ? "ok" : "failed")}: error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
+            return ok ? 0 : 1;
+        }
+        if (args.Length > 1 && args[0] == "--apps")
+        {
+            // Development aid: dump the Start menu's app list, as the dock resolves each entry, to a tab-separated file.
+            // An optional third argument is the icon size to ask the shell for (the timings say what that costs).
+            int size = args.Length > 2 && int.TryParse(args[2], out int asked) ? asked : 256;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            List<Items.InstalledApp> apps = Items.InstalledApps.Enumerate();
+            long listed = clock.ElapsedMilliseconds;
+            // Written one line at a time: a crash on one entry then shows which one.
+            File.WriteAllLines(args[1], new[] { $"# {apps.Count} apps listed in {listed} ms; resolving…" });
+            long msResolve = 0, msIcons = 0, msMasters = 0, msThumbs = 0;
+            int icons = 0;
+            var clockAll = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var app in apps)
+            {
+                long mark = clockAll.ElapsedMilliseconds;
+                var info = Items.ItemResolver.Resolve(app.Target, null);
+                long resolve = clockAll.ElapsedMilliseconds - mark; msResolve += resolve; mark = clockAll.ElapsedMilliseconds;
+                long load = 0;
+                using var icon = info is null || info.IconSource.Length == 0 ? null : Platform.IconLoader.Load(info.IconSource, size);
+                if (icon is not null) { load = clockAll.ElapsedMilliseconds - mark; msIcons += load; mark = clockAll.ElapsedMilliseconds; }
+                File.AppendAllText(args[1], $"{resolve,4}\t{load,4}\t{app.Name}\t{app.Target}\t{(info is null ? "<unresolved>" : $"{info.Key}\t{info.Name}\t{info.IconSource}")}{Environment.NewLine}");
+                if (icon is null) continue;
+                icons++;
+                using var master = Rendering.TileBuilder.BuildMaster(icon);
+                msMasters += clockAll.ElapsedMilliseconds - mark; mark = clockAll.ElapsedMilliseconds;
+                using var thumb = Rendering.Imaging.Scale(master, 62, 62);
+                msThumbs += clockAll.ElapsedMilliseconds - mark;
+            }
+            File.AppendAllText(args[1], $"# {apps.Count} apps at icon size {size}: {listed} ms to list, {msResolve} ms resolve, {icons} icons: {msIcons} ms load, {msMasters} ms master, {msThumbs} ms thumb{Environment.NewLine}");
+            return 0;
+        }
+
+        if (args.Length > 1 && (args[0] == "--preview" || args[0] == "--picker-preview"))
+        {
+            // Development aid: build everything off-screen, save a picture, exit. Does not need a visible desktop, and
+            // runs beside a dock that is already running (it never enters the message loop).
+            Log.Init(AppConfig.LogPath);
+            var previewConfig = AppConfig.Load();
+            int value = args.Length > 2 && int.TryParse(args[2], out int parsed) ? parsed : -1;
+            using (var preview = new DockApp(previewConfig, showWelcome: false))
+            {
+                preview.Start();
+                if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value);
+                else preview.PreviewPicker(args[1], Math.Max(0, value));
+            }
+            return 0;
+        }
+
+        Log.Init(AppConfig.LogPath);
+        Log.Info($"startup: {Log.MsSinceStart():F0} ms at the managed entry point");
+        using var single = new Mutex(initiallyOwned: true, @"Local\DayouDock.SingleInstance", out bool firstInstance);
+        if (!firstInstance) return 0;   // already running: quietly step aside
+
+        try
+        {
+            var config = AppConfig.Load();
+            bool firstRun = !config.FirstRunDone;
+            if (firstRun && config.Pinned.Count == 0) config.Pinned = DefaultItems.Detect();
+            Log.Info($"startup: {Log.MsSinceStart():F0} ms after loading the config ({config.Pinned.Count} pinned items)");
+
+            using var app = new DockApp(config, showWelcome: firstRun);
+            app.Start();
+            Log.Info($"working set {Environment.WorkingSet / 1048576.0:F1} MB at start");
+            return Win32.MessageLoop();
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex);
+            Win32.ShowError("DayouDock 无法启动：\n\n" + ex.Message);
+            return 1;
+        }
+    }
+}

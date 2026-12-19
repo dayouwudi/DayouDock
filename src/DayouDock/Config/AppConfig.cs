@@ -1,0 +1,75 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace DayouDock.Config;
+
+public enum DockEdge { Bottom, Left, Right }
+
+public enum ShowMode { SmartHide, Always, AutoHide }
+
+public sealed class PinnedItem
+{
+    /// <summary>Path, shortcut, URL, or shell parsing name (shell:…, ms-settings:…) to launch.</summary>
+    public string Target { get; set; } = "";
+
+    /// <summary>Label override; null means "derive it from the target".</summary>
+    public string? Name { get; set; }
+}
+
+public sealed partial class AppConfig
+{
+    public int Version { get; set; } = 1;
+    public DockEdge Edge { get; set; } = DockEdge.Bottom;
+    public ShowMode ShowMode { get; set; } = ShowMode.SmartHide;
+    /// <summary>Icon size at rest, in DIPs.</summary>
+    public int IconSize { get; set; } = 64;
+    /// <summary>Largest hover scale. 1.0 turns magnification off.</summary>
+    public double Magnification { get; set; } = 1.6;
+    public bool ShowRunningApps { get; set; } = true;
+    public bool StartWithWindows { get; set; }
+    public bool FirstRunDone { get; set; }
+    public List<PinnedItem> Pinned { get; set; } = new();
+
+    public static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DayouDock");
+    public static string ConfigPath => Path.Combine(DataDirectory, "config.json");
+    public static string LogPath => Path.Combine(DataDirectory, "log.txt");
+
+    /// <summary>Source-generated (de)serialization: no reflection, so trimming the executable stays safe.</summary>
+    [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
+    [JsonSerializable(typeof(AppConfig))]
+    internal sealed partial class AppJsonContext : JsonSerializerContext;
+
+    /// <summary>Loads the config, or returns a fresh one when it is missing or unreadable (never throws).</summary>
+    public static AppConfig Load()
+    {
+        try
+        {
+            if (File.Exists(ConfigPath))
+            {
+                var config = JsonSerializer.Deserialize(File.ReadAllText(ConfigPath), AppJsonContext.Default.AppConfig);
+                if (config is not null) return config;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            Log.Error($"config could not be read, using defaults: {ex.Message}");
+        }
+        return new AppConfig();
+    }
+
+    /// <summary>Writes atomically (temp file + replace) so a crash can never leave a half-written config.</summary>
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDirectory);
+            string tmp = ConfigPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(this, AppJsonContext.Default.AppConfig));
+            File.Move(tmp, ConfigPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Error($"config could not be saved: {ex.Message}");
+        }
+    }
+}

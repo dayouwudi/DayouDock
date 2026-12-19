@@ -1,0 +1,1483 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using System.Text;
+using DayouDock.Config;
+using DayouDock.Items;
+using DayouDock.Native;
+using DayouDock.Platform;
+using DayouDock.Rendering;
+
+namespace DayouDock.Dock;
+
+/// <summary>
+/// The dock itself: one layered window, a baked glass plate, and icons that are redrawn only while
+/// something animates. Every state change is driven by a message (mouse, shell event, setting), so an
+/// untouched dock never wakes the CPU.
+/// </summary>
+internal sealed class DockApp : IDisposable
+{
+    private const float Quarter = 0.25f;
+    private const float Influence = 2.0f;                    // slots over which magnification fades out
+    private const float ScaleTau = 0.032f, MoveTau = 0.07f, SlideTau = 0.055f, TooltipTau = 0.03f;   // seconds
+    private const double BounceSeconds = 0.46;
+    private const float BounceAmplitude = 0.42f;             // × rest icon size
+    private const float TooltipDelay = 0.28f;                // seconds of hover before the label appears
+    private const int DragThreshold = 4;                     // pixels before a press becomes a drag
+    private const int LaunchTimeoutMs = 2200;
+    private const int PeekHoldMs = 320;
+    private const int RescanDebounceMs = 70;
+    private const int OverlapDebounceMs = 160;               // window drags arrive in bursts; check overlap less often
+    private const int GlassPad = 80;                         // wallpaper margin sampled around the window
+    private const uint WM_POWERBROADCAST = 0x0218, PBT_APMRESUMEAUTOMATIC = 0x0012;
+    private const int VK_SHIFT = 0x10;
+    private const int WM_CLOSE = 0x0010;
+
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, LaunchBase = 1000 }
+
+    private enum Cmd : uint
+    {
+        ShowDock = 1, AddApp, AddFolder, Exit,
+        EdgeBottom, EdgeLeft, EdgeRight,
+        ModeSmart, ModeAlways, ModeAuto,
+        SizeSmall, SizeMedium, SizeLarge,
+        MagOff, MagSmall, MagMedium, MagLarge,
+        AutoStart, ItemOpen, ItemNew, ItemCloseWindow, ItemPin, ItemUnpin, ItemShowInFolder, AddFile,
+    }
+
+    private readonly AppConfig _config;
+    private readonly bool _showWelcome;
+    private readonly LayeredWindow _window;
+    private readonly FramePump _pump;
+    private readonly RunningApps _running = new();
+    private readonly ImageAttributes _ia = Imaging.NewTileFlipAttributes();
+    private readonly ImageAttributes _iaFaded = FadedAttributes(0.35f);
+    private readonly StringFormat _centered = new()
+    {
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center,
+        FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.NoClip,
+        Trimming = StringTrimming.None,
+    };
+    private readonly Stopwatch _clock = new();
+    private readonly List<DockItem> _pinned = new();
+    private readonly Dictionary<string, DockItem> _runningItems = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<DockItem> _iconQueue = new();
+    private List<DockItem> _visible = new();
+    private string _windowSignature = "";    // which items are running / minimized; repaint only when it changes
+    private int _firstRunningIndex = -1;
+    private int _nextOrder;
+
+    private DockMetrics _m = DockMetrics.Create(1f, 64, 1.6, false);
+    private Geometry _g = new();
+    private Bitmap? _glass;
+    private string? _glassWallpaper;
+    private int _glassPosition = -1;
+    private RectangleF _glassPlate;
+    // The blurred wallpaper of the whole monitor at quarter resolution. Decoding the picture is the expensive part,
+    // so it is kept until the picture, the monitor or the blur changes; re-baking the plate is then a few milliseconds.
+    private Bitmap? _wallpaperBlur;
+    private Rectangle _blurArea;
+    private string? _blurWallpaper;
+    private int _blurPosition = -1;
+    private Color _blurBackground;
+    private float _blurRadius = -1f;
+    private GlassStyle _style = GlassStyle.FrostedLight;
+    private Font? _fontLatin;
+    private Font? _fontCjk;
+    private bool _hasVariableFont;
+    private TrayIcon? _tray;
+    private LayeredWindow? _sensor;
+    private AppPicker? _picker;
+    private Rectangle _workArea, _monitorArea;
+    private uint _taskbarCreated;
+    private bool _exitRequested;
+    private bool _rescanScheduled;
+
+    // Interaction state
+    private float _cursorAlong = float.NaN;
+    private bool _mouseInside;
+    private int _hoverIndex = -1;
+    private double _hoverSince;
+    private float _tooltipAlpha;
+    private bool _pressed, _dragging, _dragRemove;
+    private Point _pressPoint;
+    private int _pressIndex = -1, _dragIndex = -1;
+
+    // Visibility state
+    private bool _overlap, _peeking;
+    private float _slide = 1f, _slideTarget = 1f;    // 0 = fully in, 1 = fully out
+    private double _lastFrame;
+    private int _frames;                              // frames rendered so far (diagnostics)
+
+    public DockApp(AppConfig config, bool showWelcome)
+    {
+        _config = config;
+        _showWelcome = showWelcome;
+        _window = new LayeredWindow(0, 0, 64, 64, "DayouDock");
+        _window.MessageHandler = OnMessage;
+        _window.Destroyed += () => Win32.PostQuitMessage(0);
+        _pump = new FramePump(_window.Handle);
+    }
+
+    public void Start()
+    {
+        _taskbarCreated = Win32.RegisterWindowMessageW("TaskbarCreated");
+        Win32.RegisterShellHookWindow(_window.Handle);
+        _style = CurrentStyle();
+        _hasVariableFont = HasFont("Segoe UI Variable Text");
+        double tFonts = Log.MsSinceStart();
+        Log.Info($"startup: {tFonts:F0} ms after the font check");
+
+        ReadScreenMetrics();
+        RebuildMetrics();
+
+        // The first window enumeration runs on its own thread, next to the work below, and is joined before the first
+        // layout: the dock then appears with its running apps in place instead of stuttering right after it shows.
+        _running.Invalidated += ScheduleRescan;
+        _running.Scanned += OnScanned;
+        _running.Start();
+        Thread firstScan = _running.StartBackgroundScan();
+
+        double tItems = Log.MsSinceStart();
+        foreach (PinnedItem pinned in _config.Pinned)
+        {
+            var info = ItemResolver.Resolve(pinned.Target, pinned.Name);
+            if (info is null) continue;
+            var item = new DockItem { Info = info, Pinned = pinned };
+            _pinned.Add(item);
+            PrepareSprites(item);
+        }
+        Log.Info($"startup: {tItems:F0} ms after the metrics, {Log.MsSinceStart() - tItems:F0} ms to resolve and prepare {_pinned.Count} pinned icons");
+        double tWallpaper = Log.MsSinceStart();
+        EnsureWallpaper(Wallpaper.Query(_window.Handle));
+        Log.Info($"startup: {Log.MsSinceStart():F0} ms after the wallpaper, {Log.MsSinceStart() - tWallpaper:F0} ms for it");
+        firstScan.Join(TimeSpan.FromSeconds(2));
+        OnScanned();
+        RefreshLayout();
+        Log.Info($"startup: {Log.MsSinceStart():F0} ms after the first layout");
+
+        _tray = new TrayIcon(_window.Handle, WM_APP.Tray, "DayouDock");
+        _clock.Start();
+        UpdateVisibility();
+        Render();
+        _pump.RequestFrame();
+        Win32.SetTimer(_window.Handle, (nint)TimerId.Trim, 2500, 0);
+        Log.Info($"ready in {Log.MsSinceStart():F0} ms: {_visible.Count} items, window {_g.Window}, dpi {_m.Dpi}, mode {_config.ShowMode}, edge {_config.Edge}");
+    }
+
+    // ---------------------------------------------------------------- geometry & assets
+
+    private GlassStyle CurrentStyle() => Theme.AppsUseLightTheme() ? GlassStyle.FrostedLight : GlassStyle.FrostedDark;
+
+    /// <summary>True when the font family is installed. Asking GDI+ for one family is far cheaper than listing them all.</summary>
+    private static bool HasFont(string family)
+    {
+        try { using var candidate = new FontFamily(family); return true; }
+        catch (ArgumentException) { return false; }
+    }
+
+    private void ReadScreenMetrics()
+    {
+        _workArea = Win32.PrimaryWorkArea();
+        nint monitor = Win32.MonitorFromWindow(_window.Handle, Win32.MONITOR_DEFAULTTONEAREST);
+        var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+        _monitorArea = Win32.GetMonitorInfoW(monitor, ref info) ? info.rcMonitor : _workArea;
+    }
+
+    private void RebuildMetrics() =>
+        _m = DockMetrics.Create(_window.DpiScale, Math.Clamp(_config.IconSize, 32, 128), Math.Clamp(_config.Magnification, 1.0, 3.0),
+            _config.Edge != DockEdge.Bottom);
+
+    /// <summary>Shows a lettered tile at once and queues the real icon: the dock must never wait on the shell.</summary>
+    private void PrepareSprites(DockItem item)
+    {
+        if (item.Sprites.IsEmpty)
+            item.Sprites.Build(Placeholder(item.Info.Name), _m.IconBase, _m.IconMax);
+        QueueIcon(item);
+    }
+
+    /// <summary>Sizes changed: refetch real icons (old sprites stay visible meanwhile), redraw placeholders.</summary>
+    private void RebuildSprites(DockItem item)
+    {
+        if (item.HasRealIcon) QueueIcon(item);
+        else item.Sprites.Build(Placeholder(item.Info.Name), _m.IconBase, _m.IconMax);
+    }
+
+    private void QueueIcon(DockItem item)
+    {
+        if (_iconQueue.Contains(item)) return;
+        _iconQueue.Enqueue(item);
+        if (_iconQueue.Count == 1) Win32.PostMessageW(_window.Handle, WM_APP.LoadIcon, 0, 0);
+    }
+
+    /// <summary>One icon per message, so a slow shell call only delays itself instead of the whole dock.</summary>
+    private void LoadNextIcon()
+    {
+        while (_iconQueue.Count > 0)
+        {
+            DockItem item = _iconQueue.Dequeue();
+            if (!_pinned.Contains(item) && !_runningItems.ContainsValue(item)) continue;   // removed meanwhile
+            Bitmap? icon = item.Info.IconSource.Length > 0 ? IconLoader.Load(item.Info.IconSource) : null;
+            if (icon is null)
+            {
+                Log.Warn($"no icon available for '{item.Info.Name}' (source: {item.Info.IconSource}), keeping its lettered tile");
+                continue;
+            }
+            using (icon)
+            {
+                Bitmap master = TileBuilder.BuildMaster(icon);
+                item.Sprites.Build(master, _m.IconBase, _m.IconMax);
+            }
+            item.HasRealIcon = true;
+            Render();
+            break;
+        }
+        if (_iconQueue.Count > 0) Win32.PostMessageW(_window.Handle, WM_APP.LoadIcon, 0, 0);
+    }
+
+    /// <summary>Letter on a tinted tile, for the rare target the shell has no icon for.</summary>
+    private static Bitmap Placeholder(string name)
+    {
+        var master = new Bitmap(TileBuilder.MasterSize, TileBuilder.MasterSize, PixelFormat.Format32bppPArgb);
+        using var g = Imaging.CreateGraphics(master);
+        int hash = name.Length > 0 ? name[0] << 8 | name[^1] : 0;
+        var palette = new[] { Color.FromArgb(255, 90, 170, 255), Color.FromArgb(255, 120, 150, 255), Color.FromArgb(255, 70, 190, 170), Color.FromArgb(255, 240, 150, 80), Color.FromArgb(255, 235, 110, 130) };
+        Color a = palette[hash % palette.Length], b = Color.FromArgb(255, Math.Max(0, a.R - 60), Math.Max(0, a.G - 40), Math.Min(255, a.B + 60));
+        float side = TileBuilder.MasterSize * 0.84f, o = (TileBuilder.MasterSize - side) / 2f;
+        using var shape = Imaging.Squircle(new RectangleF(o, o, side, side));
+        using var brush = new LinearGradientBrush(new RectangleF(o, o, side, side), b, a, LinearGradientMode.Vertical);
+        g.FillPath(brush, shape);
+        string letter = name.Length > 0 ? char.ToUpperInvariant(name[0]).ToString() : "?";
+        using var font = new Font("Segoe UI", TileBuilder.MasterSize * 0.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var white = new SolidBrush(Color.White);
+        using var centered = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        g.DrawString(letter, font, white, new RectangleF(o, o, side, side), centered);
+        return master;
+    }
+
+    /// <summary>Rebuilds the ordered item list, the window geometry and, if the plate moved, the glass.</summary>
+    private void RefreshLayout()
+    {
+        var visible = new List<DockItem>(_pinned.Count + _runningItems.Count);
+        visible.AddRange(_pinned);
+        _firstRunningIndex = -1;
+        if (_config.ShowRunningApps && _runningItems.Count > 0)
+        {
+            _firstRunningIndex = visible.Count;
+            visible.AddRange(_runningItems.Values.OrderBy(i => i.Order));
+        }
+        _visible = visible;
+        _hoverIndex = -1;
+
+        int n = Math.Max(1, visible.Count);
+        float length = n * _m.IconBase + Math.Max(0, n - 1) * _m.Gap + (_firstRunningIndex >= 0 ? _m.SeparatorExtra : 0);
+        float plateLength = length + 2 * _m.PlateSidePad;
+        bool vertical = _m.Vertical;
+        int width = vertical ? _m.ShadowMargin + _m.PlateHeight + _m.TooltipRoom : (int)MathF.Ceiling(plateLength + 2 * _m.ShadowMargin);
+        int height = vertical ? (int)MathF.Ceiling(plateLength + 2 * _m.ShadowMargin) : _m.TooltipRoom + _m.PlateHeight + _m.ShadowMargin;
+        Rectangle work = _workArea;
+        Rectangle window = _config.Edge switch
+        {
+            DockEdge.Left => new Rectangle(work.Left, work.Top + Math.Max(0, (work.Height - height) / 2), width, height),
+            DockEdge.Right => new Rectangle(work.Right - width, work.Top + Math.Max(0, (work.Height - height) / 2), width, height),
+            _ => new Rectangle(work.Left + (work.Width - width) / 2, work.Bottom - height, width, height),
+        };
+        float baseline = _config.Edge switch
+        {
+            DockEdge.Left => _m.ShadowMargin + _m.PlatePad,
+            DockEdge.Right => width - _m.ShadowMargin - _m.PlatePad,
+            _ => height - _m.ShadowMargin - _m.PlatePad,
+        };
+        float mainStart = _m.PlateSidePad + _m.ShadowMargin;
+        RectangleF plate = _config.Edge switch
+        {
+            DockEdge.Left => new RectangleF(_m.ShadowMargin, _m.ShadowMargin, _m.PlateHeight, plateLength),
+            DockEdge.Right => new RectangleF(width - _m.ShadowMargin - _m.PlateHeight, _m.ShadowMargin, _m.PlateHeight, plateLength),
+            _ => new RectangleF(_m.ShadowMargin, _m.TooltipRoom, plateLength, _m.PlateHeight),
+        };
+
+        bool changed = _g.Window != window || _g.Plate != plate || _g.Baseline != baseline || _g.MainStart != mainStart;
+        _g = new Geometry { Window = window, Plate = plate, Baseline = baseline, MainStart = mainStart, PlateLength = plateLength };
+        _window.SetBounds(window.X, window.Y, window.Width, window.Height);
+        AssignRestCenters();
+        PositionSensor();
+        if (changed) RebuildGlass();   // the plate moved: re-bake it (the cached wallpaper is reused)
+    }
+
+    private void AssignRestCenters()
+    {
+        float cursor = _g.MainStart;
+        _g.SeparatorAt = float.NaN;
+        for (int i = 0; i < _visible.Count; i++)
+        {
+            DockItem item = _visible[i];
+            if (i > 0)
+            {
+                cursor += _m.Gap;
+                if (i == _firstRunningIndex)
+                {
+                    _g.SeparatorAt = cursor + 0.5f;
+                    cursor += 1 + _m.Gap;
+                }
+            }
+            item.RestCenter = cursor + _m.IconBase / 2f;
+            if (float.IsNaN(item.Center)) item.Center = item.RestCenter;
+            item.CenterTarget = item.RestCenter;
+            cursor += _m.IconBase;
+        }
+    }
+
+    private void RebuildGlass(bool force = false) => RebuildGlass(Wallpaper.Query(_window.Handle), force);
+
+    /// <summary>Bakes the plate: blurred wallpaper, tint, sheen. Cheap unless the wallpaper itself has to be decoded.</summary>
+    private void RebuildGlass(Wallpaper.Info info, bool force = false)
+    {
+        Rectangle bounds = _window.Bounds;
+        if (!force && _glass is not null && _glass.Width == bounds.Width && _glass.Height == bounds.Height
+            && _glassPlate == _g.Plate && info.ImagePath == _glassWallpaper && info.Position == _glassPosition)
+            return;
+
+        var clock = Stopwatch.StartNew();
+        EnsureWallpaper(info, force);
+        long rendered = clock.ElapsedMilliseconds;
+        // Where the window sits inside the quarter-resolution monitor picture.
+        var origin = new Point(
+            (int)MathF.Round((bounds.X - _blurArea.X) * Quarter),
+            (int)MathF.Round((bounds.Y - _blurArea.Y) * Quarter));
+        Bitmap glass = GlassBackground.Build(bounds.Size, _g.Plate, _m.Dpi, _style, _wallpaperBlur, Quarter, transparentFill: false, origin);
+        _glass?.Dispose();
+        _glass = glass;
+        _glassWallpaper = info.ImagePath;
+        _glassPosition = info.Position;
+        _glassPlate = _g.Plate;
+        Log.Info($"glass rebuilt in {clock.ElapsedMilliseconds} ms (wallpaper {rendered}, material {clock.ElapsedMilliseconds - rendered})");
+    }
+
+    /// <summary>Decodes and blurs the wallpaper of the whole monitor, unless the cached one is still the right picture.</summary>
+    private void EnsureWallpaper(Wallpaper.Info info, bool force = false)
+    {
+        Rectangle monitor = info.Monitor;
+        Rectangle area = monitor.Width > 0 && monitor.Height > 0 ? monitor : _monitorArea;
+        float radius = _style.BlurRadius * _m.Dpi;
+        if (!force && _wallpaperBlur is not null && info.ImagePath == _blurWallpaper && info.Position == _blurPosition
+            && info.Background == _blurBackground && area == _blurArea && radius == _blurRadius)
+            return;
+
+        Bitmap blur = Wallpaper.Render(area, info, Quarter, (int)radius, Log.Info);
+        _wallpaperBlur?.Dispose();
+        _wallpaperBlur = blur;
+        _blurWallpaper = info.ImagePath;
+        _blurPosition = info.Position;
+        _blurBackground = info.Background;
+        _blurArea = area;
+        _blurRadius = radius;
+    }
+
+    private void PositionSensor()
+    {
+        if (_sensor is null)
+        {
+            _sensor = new LayeredWindow(0, 0, 2, 2);
+            _sensor.MessageHandler = OnSensorMessage;
+        }
+        Rectangle screen = _monitorArea;
+        Rectangle rect = _config.Edge switch
+        {
+            DockEdge.Left => new Rectangle(screen.Left, screen.Top, 2, screen.Height),
+            DockEdge.Right => new Rectangle(screen.Right - 2, screen.Top, 2, screen.Height),
+            _ => new Rectangle(screen.Left, screen.Bottom - 2, screen.Width, 2),
+        };
+        if (_sensor.Bounds != rect)
+        {
+            _sensor.SetBounds(rect.X, rect.Y, rect.Width, rect.Height);
+            // Alpha 1 is invisible to the eye but still hit-testable: a "trip wire" along the screen edge.
+            using var g = _sensor.BeginDraw();
+            g.Clear(Color.FromArgb(1, 0, 0, 0));
+            _sensor.Present();
+        }
+        bool needed = _config.ShowMode == ShowMode.AutoHide || (_config.ShowMode == ShowMode.SmartHide && _overlap);
+        if (needed) _sensor.Show(); else _sensor.Hide();
+    }
+
+    // ---------------------------------------------------------------- running apps & visibility
+
+    private void ScheduleRescan(bool structural)
+    {
+        // Window positions only matter to smart hiding; "always visible" can ignore drags entirely.
+        if (!structural && _config.ShowMode == ShowMode.Always) return;
+        if (_rescanScheduled) return;
+        _rescanScheduled = true;
+        Win32.SetTimer(_window.Handle, (nint)TimerId.Rescan, (uint)(structural ? RescanDebounceMs : OverlapDebounceMs), 0);
+    }
+
+    /// <summary>Applies the result of a window enumeration. Runs on the dock's own thread, also after the background first scan.</summary>
+    private void OnScanned()
+    {
+        SyncWindows();
+        UpdateOverlap();
+    }
+
+    private void SyncWindows()
+    {
+        foreach (DockItem item in _visible) item.Windows.Clear();
+        var byKey = new Dictionary<string, DockItem>(_visible.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (DockItem item in _pinned) byKey[item.Key] = item;
+
+        bool listChanged = false;
+        foreach (AppWindow window in _running.Windows)
+        {
+            if (!byKey.TryGetValue(window.Key, out DockItem? item))
+            {
+                if (!_config.ShowRunningApps) continue;
+                if (!_runningItems.TryGetValue(window.Key, out item))
+                {
+                    item = CreateRunningItem(window);
+                    _runningItems[window.Key] = item;
+                    listChanged = true;
+                }
+                byKey[window.Key] = item;
+            }
+            item.Windows.Add(window);
+        }
+        foreach (string gone in _runningItems.Where(kv => kv.Value.Windows.Count == 0).Select(kv => kv.Key).ToArray())
+        {
+            _runningItems[gone].Dispose();
+            _runningItems.Remove(gone);
+            listChanged = true;
+        }
+        if (listChanged) RefreshLayout();
+
+        // Repaint only when what is drawn would differ: running lights and the minimized look.
+        var signature = new StringBuilder(_visible.Count);
+        foreach (DockItem item in _visible)
+            signature.Append(item.HasWindows ? (item.Windows.Any(w => !w.Minimized) ? 'r' : 'm') : '-');
+        if (listChanged || !signature.Equals(_windowSignature))
+        {
+            _windowSignature = signature.ToString();
+            Render();
+        }
+    }
+
+    private DockItem CreateRunningItem(AppWindow window)
+    {
+        string key = window.Key;
+        bool isFile = key.Length > 2 && key[1] == ':' && File.Exists(key);
+        // Folder windows all belong to "explorer", which is not a path: resolve the program itself (name, icon, key).
+        ItemInfo? info = key == "explorer"
+            ? ItemResolver.Resolve(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), null)
+            : isFile ? ItemResolver.Resolve(key, null) : ItemResolver.Resolve(@"shell:AppsFolder\" + key, null);
+        info ??= new ItemInfo
+        {
+            Target = isFile ? key : @"shell:AppsFolder\" + key,
+            Name = window.Title.Length > 0 ? window.Title : Path.GetFileNameWithoutExtension(key),
+            Key = key,
+            IconSource = isFile ? key : "",
+        };
+        var item = new DockItem { Info = info, Order = _nextOrder++ };
+        PrepareSprites(item);
+        return item;
+    }
+
+    /// <summary>True when an application window covers the plate, which is what "smart hide" reacts to.</summary>
+    private void UpdateOverlap()
+    {
+        bool overlap = false;
+        if (_config.ShowMode != ShowMode.Always)
+        {
+            var plate = Rectangle.Round(_g.Plate);
+            plate.Offset(_g.Window.Location);
+            foreach (AppWindow window in _running.Windows)
+            {
+                if (window.Minimized || window.Bounds.IsEmpty) continue;
+                if (window.Bounds.IntersectsWith(plate)) { overlap = true; break; }
+            }
+        }
+        if (overlap == _overlap) return;
+        _overlap = overlap;
+        Log.Info($"overlap -> {overlap}");
+        if (!overlap) _peeking = false;
+        UpdateVisibility();
+    }
+
+    private void UpdateVisibility()
+    {
+        bool show = _config.ShowMode switch
+        {
+            ShowMode.Always => true,
+            ShowMode.AutoHide => _peeking,
+            _ => !_overlap || _peeking,
+        };
+        if (show != (_slideTarget < 0.5f)) Log.Info($"visibility -> {(show ? "shown" : "hidden")}");
+        _slideTarget = show ? 0 : 1;
+        if (show && !_window.Visible)
+        {
+            _slide = 1;
+            Render();
+            _window.Show();
+        }
+        PositionSensor();
+        _pump.RequestFrame();
+    }
+
+    private void ArmPeekTimer() => Win32.SetTimer(_window.Handle, (nint)TimerId.Peek, PeekHoldMs, 0);
+
+    // ---------------------------------------------------------------- messages
+
+    private nint? OnMessage(uint msg, nint wParam, nint lParam)
+    {
+        if (msg == WM_APP.Frame) { OnFrame(); return 0; }
+        if (msg == WM_APP.ShowPicker) { ShowPicker(); return 0; }
+        if (msg == WM_APP.LoadIcon) { LoadNextIcon(); return 0; }
+        if (msg == WM_APP.SystemChange) { OnSystemChange(); return 0; }
+        if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
+        if (msg == WM_APP.Tray) { OnTray(wParam, lParam); return 0; }
+        if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); return 0; }
+
+        switch (msg)
+        {
+            case WM.MOUSEMOVE: OnMouseMove(LayeredWindow.MousePoint(lParam)); return 0;
+            case WM.MOUSELEAVE: OnMouseLeave(); return 0;
+            case WM.LBUTTONDOWN: OnButtonDown(LayeredWindow.MousePoint(lParam)); return 0;
+            case WM.LBUTTONUP: OnButtonUp(LayeredWindow.MousePoint(lParam)); return 0;
+            case WM.MBUTTONUP: { int i = HitTest(LayeredWindow.MousePoint(lParam)); if (i >= 0) Launch(_visible[i]); return 0; }
+            case WM.RBUTTONUP: ShowItemMenu(LayeredWindow.MousePoint(lParam)); return 0;
+            case WM.CAPTURECHANGED:
+                _pressed = false;
+                if (_dragging) EndDrag();
+                return 0;
+            case WM.CLOSE: Exit(); return 0;
+            case WM.TIMER: OnTimer((int)wParam); return 0;
+
+            // The system *sends* the messages below from other processes. COM calls are refused while a sent
+            // message is being handled, so only note what changed and do the work from a posted message.
+            case WM.COPYDATA:
+                // dwData and lpData are the first and third pointers of COPYDATASTRUCT.
+                if (Marshal.ReadIntPtr(lParam) == 1 && Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size) != 0)
+                {
+                    _snapshotPrefix = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
+                    QueueSystemChange(SystemChange.Snapshot);
+                }
+                return 1;
+            case WM.SETTINGCHANGE: QueueSystemChange(SystemChange.Settings); return 0;
+            case WM.DISPLAYCHANGE:
+            case WM.DPICHANGED: QueueSystemChange(SystemChange.Display); return 0;
+            case WM.POWERBROADCAST:
+                if ((uint)wParam == PBT_APMRESUMEAUTOMATIC) QueueSystemChange(SystemChange.Power);   // the wallpaper often changes across a lock
+                return 0;
+            case WM.THEMECHANGED:
+            case WM.DWMCOLORIZATIONCOLORCHANGED: QueueSystemChange(SystemChange.Theme); return 0;
+        }
+        return null;
+    }
+
+    [Flags]
+    private enum SystemChange { None = 0, Theme = 1, Settings = 2, Display = 4, Power = 8, Snapshot = 16 }
+
+    private SystemChange _pendingChanges;
+    private string _snapshotPrefix = "";
+
+    private void QueueSystemChange(SystemChange change)
+    {
+        bool idle = _pendingChanges == SystemChange.None;
+        _pendingChanges |= change;
+        if (idle) Win32.PostMessageW(_window.Handle, WM_APP.SystemChange, 0, 0);
+    }
+
+    /// <summary>Coalesces system notifications: a display change redoes more than a settings change, which redoes more than a theme change.</summary>
+    private void OnSystemChange()
+    {
+        SystemChange changes = _pendingChanges;
+        _pendingChanges = SystemChange.None;
+        if (_exitRequested) return;
+        try
+        {
+            if (changes.HasFlag(SystemChange.Display)) OnDisplayChange();
+            else if (changes.HasFlag(SystemChange.Settings)) OnSettingChange();
+            else if (changes.HasFlag(SystemChange.Theme)) RefreshTheme();
+            if (changes.HasFlag(SystemChange.Power)) { RebuildGlass(force: true); _pump.RequestFrame(); }
+            if (changes.HasFlag(SystemChange.Snapshot) && _snapshotPrefix.Length > 0) SnapshotTo(_snapshotPrefix);
+        }
+        catch (Exception ex) { Log.Error(ex); }
+    }
+
+    private nint? OnSensorMessage(uint msg, nint wParam, nint lParam)
+    {
+        switch (msg)
+        {
+            case WM.MOUSEMOVE:
+                if (!_peeking) { _peeking = true; UpdateVisibility(); }
+                ArmPeekTimer();
+                return 0;
+            case WM.MOUSELEAVE:
+                ArmPeekTimer();
+                return 0;
+        }
+        return null;
+    }
+
+    private void OnTray(nint wParam, nint lParam)
+    {
+        uint evt = (uint)(lParam & 0xFFFF);
+        long w = wParam;
+        int x = (short)(w & 0xFFFF), y = (short)((w >> 16) & 0xFFFF);
+        switch (evt)
+        {
+            case WM.CONTEXTMENU:
+            case WM.RBUTTONUP:
+            case WM.RBUTTONDOWN: ShowTrayMenu(x, y); break;
+            case Win32.NIN_SELECT:
+            case Win32.NIN_KEYSELECT:
+            case WM.LBUTTONUP:
+                _peeking = true;
+                UpdateVisibility();
+                ArmPeekTimer();
+                break;
+        }
+    }
+
+    private void OnTimer(int id)
+    {
+        nint hwnd = _window.Handle;
+        if (id == (int)TimerId.Rescan)
+        {
+            Win32.KillTimer(hwnd, id);
+            _rescanScheduled = false;
+            _running.Scan();
+        }
+        else if (id == (int)TimerId.Peek)
+        {
+            Win32.KillTimer(hwnd, id);
+            if (!_mouseInside) { _peeking = false; UpdateVisibility(); }
+        }
+        else if (id == (int)TimerId.Trim)
+        {
+            Win32.KillTimer(hwnd, id);
+            // Aggressive also compacts the large-object heap and hands freed segments back to Windows.
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            Win32.SetProcessWorkingSetSize(Win32.GetCurrentProcess(), -1, -1);
+            if (_showWelcome)
+            {
+                _tray?.ShowBalloon("DayouDock 已启动", "右键点击程序坞或托盘图标，可以添加应用、调整位置和显示方式。把图标拖出程序坞即可移除。");
+                _config.FirstRunDone = true;
+                _config.Save();
+            }
+        }
+        else if (id >= (int)TimerId.LaunchBase)
+        {
+            Win32.KillTimer(hwnd, id);
+            int index = id - (int)TimerId.LaunchBase;
+            if (index >= 0 && index < _visible.Count)
+            {
+                DockItem item = _visible[index];
+                if (item.LaunchPending && !item.HasWindows) StartBounce(item, 3);   // macOS: keeps bouncing when no window appears
+                item.LaunchPending = false;
+            }
+        }
+    }
+
+    private void OnSettingChange()
+    {
+        RefreshTheme();
+        ReadScreenMetrics();
+        RefreshLayout();
+        RebuildGlass();
+        _pump.RequestFrame();
+    }
+
+    private void RefreshTheme()
+    {
+        GlassStyle style = CurrentStyle();
+        if (style == _style) return;
+        _style = style;
+        RebuildGlass(force: true);
+        _pump.RequestFrame();
+    }
+
+    private void OnDisplayChange()
+    {
+        ReadScreenMetrics();
+        RebuildMetrics();
+        foreach (DockItem item in _pinned) RebuildSprites(item);
+        foreach (DockItem item in _runningItems.Values) RebuildSprites(item);
+        _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontLatin = null; _fontCjk = null;
+        RefreshLayout();
+        _pump.RequestFrame();
+    }
+
+    // ---------------------------------------------------------------- interaction
+
+    private float Along(Point p) => _m.Vertical ? p.Y : p.X;
+
+    private void OnMouseMove(Point p)
+    {
+        float along = Along(p);
+        _cursorAlong = along;
+        if (!_mouseInside)
+        {
+            _mouseInside = true;
+            Win32.KillTimer(_window.Handle, (nint)TimerId.Peek);
+        }
+        if (_pressed && !_dragging && MathF.Abs(p.X - _pressPoint.X) + MathF.Abs(p.Y - _pressPoint.Y) >= DragThreshold) BeginDrag();
+
+        if (_dragging) { DragTo(along, p); return; }
+
+        int index = HitTest(p);
+        if (index != _hoverIndex)
+        {
+            _hoverIndex = index;
+            _hoverSince = _clock.Elapsed.TotalSeconds;
+            Log.Info($"hover -> {(index >= 0 ? _visible[index].Info.Name : "none")}");
+        }
+        UpdateMagnification();
+    }
+
+    private void OnMouseLeave()
+    {
+        _mouseInside = false;
+        _hoverIndex = -1;
+        _cursorAlong = float.NaN;
+        if (!_dragging) UpdateMagnification();
+        ArmPeekTimer();
+        _pump.RequestFrame();
+    }
+
+    private void OnButtonDown(Point p)
+    {
+        _picker?.Close();   // touching the dock means the "add apps" sheet has done its job
+        _pressed = true;
+        _pressPoint = p;
+        _pressIndex = HitTest(p);
+        Win32.SetCapture(_window.Handle);
+    }
+
+    private void OnButtonUp(Point p)
+    {
+        if (!_pressed) return;
+        _pressed = false;
+        Win32.ReleaseCapture();
+        if (_dragging) { EndDrag(); return; }
+        int index = HitTest(p);
+        if (index >= 0 && index == _pressIndex)
+        {
+            DockItem item = _visible[index];
+            bool shift = (Win32.GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (shift) Launch(item); else ActivateOrLaunch(item);
+        }
+        _pressIndex = -1;
+    }
+
+    private void BeginDrag()
+    {
+        _dragging = true;
+        _dragRemove = false;
+        _dragIndex = _pressIndex;
+        if (_dragIndex < 0) { _dragging = false; return; }
+        Log.Info($"drag start '{_visible[_dragIndex].Info.Name}'");
+        _hoverIndex = -1;
+        UpdateMagnification();
+    }
+
+    private void DragTo(float along, Point p)
+    {
+        DockItem item = _visible[_dragIndex];
+        float half = _m.IconBase / 2f;
+        item.Center = item.CenterTarget = Math.Clamp(along, _g.MainStart + half, _g.MainStart + _g.PlateLength - 2 * _m.PlateSidePad - half);
+        item.Scale = item.ScaleTarget = 1f;
+
+        int last = _firstRunningIndex >= 0 ? _firstRunningIndex - 1 : _visible.Count - 1;   // pinned icons never cross into the running section
+        bool moved = false;
+        while (_dragIndex > 0 && item.Center < _visible[_dragIndex - 1].RestCenter)
+        {
+            (_visible[_dragIndex - 1], _visible[_dragIndex]) = (_visible[_dragIndex], _visible[_dragIndex - 1]);
+            _dragIndex--;
+            moved = true;
+        }
+        while (_dragIndex < last && item.Center > _visible[_dragIndex + 1].RestCenter)
+        {
+            (_visible[_dragIndex + 1], _visible[_dragIndex]) = (_visible[_dragIndex], _visible[_dragIndex + 1]);
+            _dragIndex++;
+            moved = true;
+        }
+        if (moved) AssignRestCenters();
+        UpdateMagnification();
+
+        // Distance outside the plate in the cross direction: pulling away far enough unpins on release.
+        RectangleF plate = _g.Plate;
+        float away = _config.Edge switch
+        {
+            DockEdge.Left => p.X > plate.Right ? p.X - plate.Right : p.X < plate.Left ? plate.Left - p.X : 0,
+            DockEdge.Right => p.X < plate.Left ? plate.Left - p.X : p.X > plate.Right ? p.X - plate.Right : 0,
+            _ => p.Y > plate.Bottom ? p.Y - plate.Bottom : p.Y < plate.Top - _m.TooltipRoom ? plate.Top - _m.TooltipRoom - p.Y : 0,
+        };
+        _dragRemove = away > _m.IconBase * 0.8f;
+        _pump.RequestFrame();
+    }
+
+    private void EndDrag()
+    {
+        _dragging = false;
+        Win32.ReleaseCapture();
+        DockItem item = _visible[_dragIndex];
+        Log.Info($"drag end '{item.Info.Name}', removed={_dragRemove}");
+        if (_dragRemove) { Unpin(item); return; }
+        SavePinnedOrder();
+        AssignRestCenters();
+        UpdateMagnification();
+    }
+
+    private void ActivateOrLaunch(DockItem item)
+    {
+        if (!item.HasWindows) { Launch(item); return; }
+        AppWindow? target = null;
+        foreach (AppWindow w in item.Windows) if (target is null || w.LastActive > target.LastActive) target = w;
+        if (target is null) return;
+        bool isForeground = !target.Minimized && Win32.GetForegroundWindow() == target.Hwnd;
+        if (!isForeground)
+        {
+            if (target.Minimized) Win32.ShowWindow(target.Hwnd, Win32.SW_RESTORE);
+            if (!Win32.SetForegroundWindow(target.Hwnd))
+            {
+                Win32.ShowWindow(target.Hwnd, Win32.SW_SHOW);
+                Win32.SetForegroundWindow(target.Hwnd);
+            }
+        }
+        StartBounce(item, 1);
+    }
+
+    private void Launch(DockItem item)
+    {
+        var sei = new SHELLEXECUTEINFO
+        {
+            cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
+            fMask = Win32.SEE_MASK_NOASYNC,
+            hwnd = 0,
+            lpVerb = null,
+            lpFile = item.Info.Target,
+            lpParameters = item.Info.Arguments.Length > 0 ? item.Info.Arguments : null,
+            lpDirectory = item.Info.WorkingDirectory.Length > 0 ? item.Info.WorkingDirectory : null,
+            nShow = Win32.SW_SHOWNORMAL,
+        };
+        bool ok = Win32.ShellExecuteExW(ref sei);
+        if (!ok) Log.Warn($"launch failed for '{item.Info.Name}' ({item.Info.Target}): error {Marshal.GetLastWin32Error()}");
+        StartBounce(item, ok ? 1 : 3);
+        if (ok && !item.HasWindows)
+        {
+            item.LaunchPending = true;
+            int index = _visible.IndexOf(item);
+            if (index >= 0) Win32.SetTimer(_window.Handle, (nint)((int)TimerId.LaunchBase + index), LaunchTimeoutMs, 0);
+        }
+    }
+
+    private void StartBounce(DockItem item, int count)
+    {
+        item.BounceStart = _clock.Elapsed.TotalSeconds;
+        item.BounceCount = count;
+        _pump.RequestFrame();
+    }
+
+    private int HitTest(Point p)
+    {
+        var point = new PointF(p.X, p.Y);
+        double now = _clock.Elapsed.TotalSeconds;
+        for (int i = _visible.Count - 1; i >= 0; i--)
+            if (ItemRect(_visible[i], now).Contains(point)) return i;
+        return -1;
+    }
+
+    /// <summary>Sets every icon's target scale from the cursor position, and the centres they are pushed to.</summary>
+    private void UpdateMagnification()
+    {
+        float magn = (float)_config.Magnification;
+        bool active = _mouseInside && !_dragging && magn > 1.01f && !float.IsNaN(_cursorAlong);
+        float slot = _m.IconBase + _m.Gap;
+        int n = _visible.Count;
+
+        float suffix = 0;
+        Span<float> growth = n <= 64 ? stackalloc float[n] : new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            DockItem item = _visible[i];
+            float target = 1f;
+            if (active)
+            {
+                float d = MathF.Abs(_cursorAlong - item.RestCenter) / slot;
+                if (d < Influence)
+                {
+                    float k = MathF.Cos(MathF.PI * d / (2 * Influence));
+                    target = 1 + (magn - 1) * k * k;
+                }
+            }
+            item.ScaleTarget = target;
+            growth[i] = (target - 1) * _m.IconBase;
+            suffix += growth[i];
+        }
+
+        // Each icon grows around its own centre; neighbours are pushed away by half of that growth.
+        float prefix = 0;
+        for (int i = 0; i < n; i++)
+        {
+            DockItem item = _visible[i];
+            item.CenterTarget = item.RestCenter - prefix / 2 + (suffix - growth[i]) / 2;
+            prefix += growth[i];
+        }
+        _pump.RequestFrame();
+    }
+
+    // ---------------------------------------------------------------- animation & drawing
+
+    private void OnFrame()
+    {
+        double now = _clock.Elapsed.TotalSeconds;
+        float dt = (float)Math.Clamp(now - _lastFrame, 0.001, 0.1);
+        _lastFrame = now;
+        bool more = Step(dt, now);
+        Render();
+        _pump.FrameHandled(more);
+    }
+
+    /// <summary>Advances all animations by <paramref name="dt"/>; returns true while anything is still moving.</summary>
+    private bool Step(float dt, double now)
+    {
+        bool active = false;
+        float kScale = 1 - MathF.Exp(-dt / ScaleTau), kMove = 1 - MathF.Exp(-dt / MoveTau);
+        float kSlide = 1 - MathF.Exp(-dt / SlideTau), kTip = 1 - MathF.Exp(-dt / TooltipTau);
+
+        foreach (DockItem item in _visible)
+        {
+            float scale = item.Scale, center = item.Center;
+            active |= Approach(ref scale, item.ScaleTarget, kScale, 0.002f);
+            if (!_dragging || item != _visible[_dragIndex]) active |= Approach(ref center, item.CenterTarget, kMove, 0.25f);
+            item.Scale = scale;
+            item.Center = center;
+            if (item.BounceStart >= 0)
+            {
+                double t = (now - item.BounceStart) / BounceSeconds;
+                if (t >= item.BounceCount) item.BounceStart = -1; else active = true;
+            }
+        }
+
+        bool tooltipOn = _hoverIndex >= 0 && _mouseInside && !_dragging && now - _hoverSince >= TooltipDelay && _slide < 0.5f;
+        active |= Approach(ref _tooltipAlpha, tooltipOn ? 1f : 0f, kTip, 0.02f);
+
+        active |= Approach(ref _slide, _slideTarget, kSlide, 0.004f);
+        return active;
+    }
+
+    private static bool Approach(ref float value, float target, float k, float epsilon)
+    {
+        if (MathF.Abs(target - value) <= epsilon) { value = target; return false; }
+        value += (target - value) * k;
+        return true;
+    }
+
+    private RectangleF ItemRect(DockItem item, double now)
+    {
+        float s = _m.IconBase * item.Scale;
+        float b = item.BounceOffset(now, BounceSeconds, BounceAmplitude * _m.IconBase);
+        return _config.Edge switch
+        {
+            DockEdge.Left => new RectangleF(_g.Baseline + b, item.Center - s / 2, s, s),
+            DockEdge.Right => new RectangleF(_g.Baseline - s - b, item.Center - s / 2, s, s),
+            _ => new RectangleF(item.Center - s / 2, _g.Baseline - s - b, s, s),
+        };
+    }
+
+    private void Render()
+    {
+        if (_exitRequested) return;
+        if (_slide >= 1f && _slideTarget >= 1f)
+        {
+            if (_window.Visible) _window.Hide();
+            return;
+        }
+        if (_glass is null) return;
+        _frames++;
+
+        double now = _clock.Elapsed.TotalSeconds;
+        float travel = _m.PlateHeight + _m.ShadowMargin;
+        float dx = 0, dy = 0;
+        switch (_config.Edge)
+        {
+            case DockEdge.Left: dx = _slide * travel; break;
+            case DockEdge.Right: dx = -_slide * travel; break;
+            default: dy = _slide * travel; break;
+        }
+
+        using var g = _window.BeginDraw(InterpolationMode.Bilinear);        if (dx != 0 || dy != 0) g.TranslateTransform(dx, dy);
+        g.DrawImageUnscaled(_glass, 0, 0);
+
+        if (!float.IsNaN(_g.SeparatorAt)) DrawSeparator(g);
+
+        DockItem? dragging = _dragging && _dragIndex >= 0 ? _visible[_dragIndex] : null;
+        foreach (DockItem item in _visible)
+        {
+            RectangleF rect = ItemRect(item, now);
+            if (rect.Width < 1) continue;
+            Bitmap sprite = item.Sprites.Get((int)MathF.Round(rect.Width), out int spriteSize);
+            var source = new RectangleF(0, 0, spriteSize, spriteSize);
+            if (item == dragging && _dragRemove) Imaging.DrawSubpixel(g, sprite, rect, source, _iaFaded);
+            else Imaging.DrawSubpixel(g, sprite, rect, source, _ia);
+        }
+
+        DrawRunningDots(g);
+        if (_tooltipAlpha > 0.01f && _hoverIndex >= 0 && _hoverIndex < _visible.Count) DrawTooltip(g, _visible[_hoverIndex]);
+
+        byte alpha = (byte)Math.Clamp(MathF.Round(255 * (1 - _slide * _slide)), 0, 255);
+        _window.Present(alpha);
+    }
+
+    private void DrawSeparator(Graphics g)
+    {
+        RectangleF plate = _g.Plate;
+        float inset = plate.Height * 0.27f;
+        Color color = _style.Dark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(56, 0, 0, 0);
+        using var brush = new SolidBrush(color);
+        if (_m.Vertical) g.FillRectangle(brush, plate.X + inset, _g.SeparatorAt - 0.5f, plate.Width - 2 * inset, 1);
+        else g.FillRectangle(brush, _g.SeparatorAt - 0.5f, plate.Y + inset, 1, plate.Height - 2 * inset);
+    }
+
+    private void DrawRunningDots(Graphics g)
+    {
+        float size = _m.DotSize, pad = _m.PlatePad / 2f;
+        foreach (DockItem item in _visible)
+        {
+            if (!item.HasWindows) continue;
+            bool allMinimized = item.Windows.All(w => w.Minimized);
+            float alpha = allMinimized ? 0.45f : 1f;
+            Color color = _style.Dark ? Color.FromArgb((int)(200 * alpha), 255, 255, 255) : Color.FromArgb((int)(160 * alpha), 20, 24, 32);
+            using var brush = new SolidBrush(color);
+            float along = item.Center;
+            RectangleF dot = _config.Edge switch
+            {
+                DockEdge.Left => new RectangleF(_g.Baseline - pad - size / 2, along - size / 2, size, size),
+                DockEdge.Right => new RectangleF(_g.Baseline + pad - size / 2, along - size / 2, size, size),
+                _ => new RectangleF(along - size / 2, _g.Baseline + pad - size / 2, size, size),
+            };
+            g.FillEllipse(brush, dot);
+        }
+    }
+
+    private Font FontFor(string text)
+    {
+        bool cjk = text.Any(c => c >= 0x2E80);
+        string family = cjk ? "Microsoft YaHei UI" : (_hasVariableFont ? "Segoe UI Variable Text" : "Segoe UI");
+        if (cjk && _fontCjk is { } cjkFont) return cjkFont;
+        if (!cjk && _fontLatin is { } latinFont) return latinFont;
+        float points = 12f * _m.Dpi * 72f / 96f;   // GDI+ resolves points against 96 DPI: scale explicitly
+        var font = new Font(family, points, FontStyle.Regular, GraphicsUnit.Point);
+        if (cjk) _fontCjk = font; else _fontLatin = font;
+        return font;
+    }
+
+    private void DrawTooltip(Graphics g, DockItem item)
+    {
+        string text = item.Info.Name;
+        if (text.Length > 48) text = text[..45] + "…";
+        Font font = FontFor(text);
+        SizeF measured = g.MeasureString(text, font, new PointF(0, 0), _centered);
+        float padX = 11 * _m.Dpi;
+        float w = Math.Min(measured.Width + 2 * padX, _window.Width - 4);
+        float h = _m.TooltipHeight;
+
+        float start = MathF.Min(item.RestCenter, item.Center) - w / 2;
+        float end = MathF.Max(item.RestCenter, item.Center) + w / 2;
+        float along = (start + end) / 2;
+        float mainSize = _m.Vertical ? _window.Height : _window.Width;
+        along = Math.Clamp(along, w / 2 + 2, mainSize - w / 2 - 2);
+
+        float reach = Math.Max(0, _m.IconMax - _m.IconBase - _m.PlatePad) + _m.TooltipGap;   // just above a fully magnified icon
+        RectangleF plate = _g.Plate;
+        RectangleF rect = _config.Edge switch
+        {
+            DockEdge.Left => new RectangleF(plate.Right + reach, along - h / 2, w, h),
+            DockEdge.Right => new RectangleF(plate.Left - reach - w, along - h / 2, w, h),
+            _ => new RectangleF(along - w / 2, plate.Top - reach - h, w, h),
+        };
+
+        int a = (int)MathF.Round(_tooltipAlpha * 255);
+        using var shape = Imaging.RoundedRect(rect, h / 2);
+        using var background = new SolidBrush(Color.FromArgb((int)(a * 0.78), 22, 24, 28));
+        g.FillPath(background, shape);
+        using var foreground = new SolidBrush(Color.FromArgb(a, 255, 255, 255));
+        g.DrawString(text, font, foreground, rect, _centered);
+    }
+
+    private static ImageAttributes FadedAttributes(float alpha)
+    {
+        var ia = new ImageAttributes();
+        ia.SetColorMatrix(new ColorMatrix { Matrix33 = alpha });
+        ia.SetWrapMode(WrapMode.TileFlipXY);
+        return ia;
+    }
+
+    // ---------------------------------------------------------------- items & commands
+
+    private void SavePinnedOrder()
+    {
+        var order = _visible.Where(i => i.Pinned is not null).Select(i => i.Pinned!).ToList();
+        if (order.SequenceEqual(_config.Pinned)) return;
+        _config.Pinned = order;
+        _pinned.Clear();
+        _pinned.AddRange(_visible.Where(i => i.Pinned is not null));
+        _config.Save();
+    }
+
+    private void Pin(DockItem item)
+    {
+        string target = item.Info.Target;
+        var pinned = new PinnedItem { Target = target, Name = item.Info.Name };
+        item.Pinned = pinned;
+        _config.Pinned.Add(pinned);
+        _pinned.Add(item);
+        _runningItems.Remove(item.Key);
+        _config.Save();
+        RefreshLayout();
+        _pump.RequestFrame();
+    }
+
+    private void Unpin(DockItem item)
+    {
+        if (item.Pinned is not null)
+        {
+            _config.Pinned.Remove(item.Pinned);
+            _pinned.Remove(item);
+            _config.Save();
+        }
+        _hoverIndex = -1;
+        if (item.HasWindows && _config.ShowRunningApps) _runningItems[item.Key] = item;   // still running: moves behind the separator
+        else item.Dispose();
+        SyncWindows();
+        RefreshLayout();
+        _pump.RequestFrame();
+    }
+
+    private void AddPicked(bool folders)
+    {
+        string? path = ItemResolver.PickItem(_window.Handle, folders);
+        if (path is not null) Pin(path, null);
+    }
+
+    // ---------------------------------------------------------------- pinned items & the "add apps" sheet
+
+    /// <summary>Adds a target to the dock and saves the configuration. Nothing happens when it is already there or unknown.</summary>
+    internal void Pin(string target, string? name)
+    {
+        if (_config.Pinned.Any(p => string.Equals(p.Target, target, StringComparison.OrdinalIgnoreCase))) return;
+        var pinned = new PinnedItem { Target = target, Name = name };
+        var info = ItemResolver.Resolve(target, name);
+        if (info is null) return;
+        var item = new DockItem { Info = info, Pinned = pinned };
+        _config.Pinned.Add(pinned);
+        _pinned.Add(item);
+        PrepareSprites(item);
+        _config.Save();
+        SyncWindows();
+        RefreshLayout();
+        _pump.RequestFrame();
+    }
+
+    internal bool IsPinned(string key, string target) =>
+        _pinned.Any(i => string.Equals(i.Info.Key, key, StringComparison.OrdinalIgnoreCase))
+        || _config.Pinned.Any(p => string.Equals(p.Target, target, StringComparison.OrdinalIgnoreCase));
+
+    internal bool DarkTheme => _style.Dark;
+
+    /// <summary>The screen the dock is on, without the taskbar; and the dock's own window rectangle.</summary>
+    internal Rectangle WorkArea => _workArea;
+    internal Rectangle DockBounds => _g.Window;
+
+    /// <summary>The wallpaper, sharp and at full resolution, for the given part of the screen (pictures for development).</summary>
+    internal Bitmap RenderWallpaper(Rectangle region) => Wallpaper.Render(region, Wallpaper.Query(_window.Handle), 1f, 0);
+
+    /// <summary>Font of the dock's families for a text: CJK glyphs come from YaHei, everything else from Segoe. <paramref name="dipPoints"/> is the size at 96 DPI.</summary>
+    internal Font CreateFont(string text, float dipPoints, FontStyle style = FontStyle.Regular)
+    {
+        bool cjk = text.Any(c => c >= 0x2E80);
+        string family = cjk ? "Microsoft YaHei UI" : (_hasVariableFont ? "Segoe UI Variable Text" : "Segoe UI");
+        // GDI+ resolves points against 96 DPI: scale explicitly.
+        return new Font(family, dipPoints * _m.Dpi * 72f / 96f, style, GraphicsUnit.Point);
+    }
+
+    /// <summary>
+    /// A frosted sheet for another window of the dock: <paramref name="sheet"/> (window pixels, inside a window at
+    /// <paramref name="windowBounds"/> on screen) gets the same wallpaper, tint and grain as the plate, plus a drop
+    /// shadow into the margin around it. Cheap: the blurred wallpaper is cached.
+    /// </summary>
+    internal Bitmap BuildSheet(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip)
+    {
+        EnsureWallpaper(Wallpaper.Query(_window.Handle));
+        var origin = new Point(
+            (int)MathF.Round((windowBounds.X - _blurArea.X) * Quarter),
+            (int)MathF.Round((windowBounds.Y - _blurArea.Y) * Quarter));
+        return GlassBackground.Build(windowBounds.Size, sheet, _m.Dpi,
+            _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = 0.34f, ShadowOffset = 12f, ShadowBlur = 28f },
+            _wallpaperBlur, Quarter, transparentFill: false, origin);
+    }
+
+    private void ShowPicker()
+    {
+        _picker ??= new AppPicker(this);
+        _picker.Show();
+    }
+
+    /// <summary>Development aid: fills the sheet without showing it on screen and saves what it looks like.</summary>
+    internal void PreviewPicker(string prefix, int scrollRows)
+    {
+        _picker ??= new AppPicker(this);
+        _picker.Preview(prefix, scrollRows);
+    }
+
+    private void ShowItemMenu(Point client)
+    {
+        int index = HitTest(client);
+        if (index < 0) { ShowTrayMenuAtCursor(); return; }
+        DockItem item = _visible[index];
+        using var menu = new MenuBuilder();
+        menu.Item(Cmd.ItemOpen, item.HasWindows ? "切换到" : "打开");
+        menu.Item(Cmd.ItemNew, "打开新窗口");
+        if (item.HasWindows) menu.Item(Cmd.ItemCloseWindow, "关闭窗口");
+        menu.Separator();
+        menu.Item(item.Pinned is not null ? Cmd.ItemUnpin : Cmd.ItemPin, item.Pinned is not null ? "从程序坞移除" : "保留在程序坞");
+        if (File.Exists(item.Info.Target)) menu.Item(Cmd.ItemShowInFolder, "打开文件所在的位置");
+        menu.Separator();
+        AppendSettings(menu);
+        RunCommand(menu.ShowAtCursor(_window.Handle), item);
+    }
+
+    private void ShowTrayMenu(int x, int y)
+    {
+        using var menu = BuildTrayMenu();
+        RunCommand(menu.Show(_window.Handle, x, y), null);
+    }
+
+    private void ShowTrayMenuAtCursor()
+    {
+        using var menu = BuildTrayMenu();
+        RunCommand(menu.ShowAtCursor(_window.Handle), null);
+    }
+
+    private MenuBuilder BuildTrayMenu()
+    {
+        var menu = new MenuBuilder();
+        menu.Item(Cmd.ShowDock, "显示程序坞");
+        menu.Separator();
+        menu.Item(Cmd.AddApp, "添加应用…");
+        menu.Item(Cmd.AddFolder, "添加文件夹…");
+        menu.Item(Cmd.AddFile, "添加文件或快捷方式…");
+        menu.Separator();
+        AppendSettings(menu);
+        menu.Separator();
+        menu.Item(Cmd.Exit, "退出 DayouDock");
+        return menu;
+    }
+
+    private void AppendSettings(MenuBuilder menu)
+    {
+        menu.Submenu("位置", sub =>
+        {
+            sub.Item(Cmd.EdgeBottom, "底部", _config.Edge == DockEdge.Bottom);
+            sub.Item(Cmd.EdgeLeft, "左侧", _config.Edge == DockEdge.Left);
+            sub.Item(Cmd.EdgeRight, "右侧", _config.Edge == DockEdge.Right);
+        });
+        menu.Submenu("显示方式", sub =>
+        {
+            sub.Item(Cmd.ModeSmart, "智能隐藏（被窗口挡住时自动让开）", _config.ShowMode == ShowMode.SmartHide);
+            sub.Item(Cmd.ModeAlways, "始终显示", _config.ShowMode == ShowMode.Always);
+            sub.Item(Cmd.ModeAuto, "贴边隐藏（鼠标碰屏幕边缘弹出）", _config.ShowMode == ShowMode.AutoHide);
+        });
+        menu.Submenu("图标大小", sub =>
+        {
+            sub.Item(Cmd.SizeSmall, "小", _config.IconSize == 48);
+            sub.Item(Cmd.SizeMedium, "中", _config.IconSize == 64);
+            sub.Item(Cmd.SizeLarge, "大", _config.IconSize == 80);
+        });
+        menu.Submenu("悬停放大", sub =>
+        {
+            sub.Item(Cmd.MagOff, "关闭", _config.Magnification <= 1.01);
+            sub.Item(Cmd.MagSmall, "小", _config.Magnification is > 1.01 and <= 1.35);
+            sub.Item(Cmd.MagMedium, "中", _config.Magnification is > 1.35 and <= 1.8);
+            sub.Item(Cmd.MagLarge, "大", _config.Magnification > 1.8);
+        });
+        menu.Item(Cmd.AutoStart, "开机自动启动", isChecked: AutoStart.IsEnabled());
+    }
+
+    private void RunCommand(Cmd cmd, DockItem? item)
+    {
+        switch (cmd)
+        {
+            case Cmd.ShowDock: _peeking = true; UpdateVisibility(); ArmPeekTimer(); break;
+            case Cmd.AddApp: ShowPicker(); break;
+            case Cmd.AddFolder: AddPicked(folders: true); break;
+            case Cmd.AddFile: AddPicked(folders: false); break;
+            case Cmd.Exit: Exit(); break;
+            case Cmd.EdgeBottom: _config.Edge = DockEdge.Bottom; ApplyGeometrySettings(); break;
+            case Cmd.EdgeLeft: _config.Edge = DockEdge.Left; ApplyGeometrySettings(); break;
+            case Cmd.EdgeRight: _config.Edge = DockEdge.Right; ApplyGeometrySettings(); break;
+            case Cmd.ModeSmart: _config.ShowMode = ShowMode.SmartHide; _config.Save(); UpdateOverlap(); UpdateVisibility(); break;
+            case Cmd.ModeAlways: _config.ShowMode = ShowMode.Always; _config.Save(); UpdateVisibility(); break;
+            case Cmd.ModeAuto: _config.ShowMode = ShowMode.AutoHide; _config.Save(); UpdateVisibility(); break;
+            case Cmd.SizeSmall: _config.IconSize = 48; ApplySizeSettings(); break;
+            case Cmd.SizeMedium: _config.IconSize = 64; ApplySizeSettings(); break;
+            case Cmd.SizeLarge: _config.IconSize = 80; ApplySizeSettings(); break;
+            case Cmd.MagOff: _config.Magnification = 1.0; ApplySizeSettings(); break;
+            case Cmd.MagSmall: _config.Magnification = 1.25; ApplySizeSettings(); break;
+            case Cmd.MagMedium: _config.Magnification = 1.6; ApplySizeSettings(); break;
+            case Cmd.MagLarge: _config.Magnification = 2.0; ApplySizeSettings(); break;
+            case Cmd.AutoStart:
+                bool enable = !AutoStart.IsEnabled();
+                AutoStart.Set(enable);
+                _config.StartWithWindows = enable;
+                _config.Save();
+                break;
+            case Cmd.ItemOpen when item is not null: ActivateOrLaunch(item); break;
+            case Cmd.ItemNew when item is not null: Launch(item); break;
+            case Cmd.ItemCloseWindow when item is { HasWindows: true }:
+                foreach (AppWindow w in item.Windows) Win32.PostMessageW(w.Hwnd, WM_CLOSE, 0, 0);
+                break;
+            case Cmd.ItemPin when item is not null && item.Pinned is null: Pin(item); break;
+            case Cmd.ItemUnpin when item is not null: Unpin(item); break;
+            case Cmd.ItemShowInFolder when item is not null:
+                var sei = new SHELLEXECUTEINFO
+                {
+                    cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(), fMask = Win32.SEE_MASK_NOASYNC,
+                    lpFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                    lpParameters = $"/select,\"{item.Info.Target}\"", nShow = Win32.SW_SHOWNORMAL,
+                };
+                Win32.ShellExecuteExW(ref sei);
+                break;
+        }
+    }
+
+    private void ApplyGeometrySettings()
+    {
+        _config.Save();
+        RebuildMetrics();
+        RefreshLayout();
+        UpdateOverlap();
+        UpdateVisibility();
+        _pump.RequestFrame();
+    }
+
+    private void ApplySizeSettings()
+    {
+        _config.Save();
+        RebuildMetrics();
+        foreach (DockItem item in _pinned) RebuildSprites(item);
+        foreach (DockItem item in _runningItems.Values) RebuildSprites(item);
+        RefreshLayout();
+        _pump.RequestFrame();
+    }
+
+    private void Exit()
+    {
+        if (_exitRequested) return;
+        _exitRequested = true;
+        Log.Info("exiting");
+        Win32.DeregisterShellHookWindow(_window.Handle);
+        _tray?.Dispose();
+        _tray = null;
+        _running.Dispose();
+        _pump.Dispose();
+        _picker?.Dispose();
+        _sensor?.Dispose();
+        _window.Dispose();
+    }
+
+    // ---------------------------------------------------------------- diagnostics
+
+    /// <summary>Saves the current surface alone, and composited over the sharp wallpaper around the window.</summary>
+    private void SnapshotTo(string prefix)
+    {
+        Log.Info($"snapshot: slide={_slide:F3} target={_slideTarget:F3} visible={_window.Visible} hover={_hoverIndex} frames={_frames}");
+        Render();
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(prefix))!);
+        using (var dock = _window.Snapshot()) dock.Save(prefix + ".png", ImageFormat.Png);
+        Rectangle bounds = _g.Window;
+        var region = new Rectangle(bounds.X - GlassPad, bounds.Y - GlassPad, bounds.Width + 2 * GlassPad, bounds.Height + 2 * GlassPad);
+        using (var scene = Wallpaper.Render(region, Wallpaper.Query(_window.Handle), 1f, 0))
+        {
+            using var g = Graphics.FromImage(scene);
+            using var dock = _window.Snapshot();
+            g.DrawImage(dock, GlassPad, GlassPad, bounds.Width, bounds.Height);
+            scene.Save(prefix + "-composite.png", ImageFormat.Png);
+        }
+        Log.Info($"snapshot written to {prefix}-composite.png");
+    }
+
+    /// <summary>Off-screen preview for development: settles the hover animation and saves the composed surface.</summary>
+    public void Preview(string path, int hoverIndex)
+    {
+        while (_iconQueue.Count > 0) LoadNextIcon();   // an off-screen picture should show the finished dock
+        _running.Scan();
+        _overlap = false;
+        _peeking = false;
+        _slide = _slideTarget = 0;
+        UpdateVisibility();
+        _slide = _slideTarget = 0;
+        if (hoverIndex >= 0 && hoverIndex < _visible.Count)
+        {
+            _mouseInside = true;
+            _hoverIndex = hoverIndex;
+            _cursorAlong = _visible[hoverIndex].RestCenter;
+            _hoverSince = _clock.Elapsed.TotalSeconds - 10;
+        }
+        UpdateMagnification();
+        for (int i = 0; i < 90; i++) Step(1f / 60, _clock.Elapsed.TotalSeconds + i * 60);
+        SnapshotTo(path);
+    }
+
+    public void Dispose()
+    {
+        Exit();
+        foreach (DockItem item in _pinned) item.Dispose();
+        foreach (DockItem item in _runningItems.Values) item.Dispose();
+        _glass?.Dispose();
+        _wallpaperBlur?.Dispose();
+        _fontLatin?.Dispose();
+        _fontCjk?.Dispose();
+    }
+
+    /// <summary>Thin wrapper over Win32 popup menus. Destroying the root also destroys its submenus.</summary>
+    private sealed class MenuBuilder : IDisposable
+    {
+        private readonly nint _root = Win32.CreatePopupMenu();
+
+        public void Item(Cmd command, string text, bool isChecked = false)
+        {
+            uint flags = Win32.MF_STRING | Win32.MF_BYPOSITION | (isChecked ? Win32.MF_CHECKED : 0);
+            Win32.AppendMenuW(_root, flags, (nint)command, text);
+        }
+
+        public void Separator() => Win32.AppendMenuW(_root, Win32.MF_SEPARATOR, 0, null);
+
+        /// <summary>Adds a submenu. Ownership passes to this menu, so the submenu must not be disposed separately.</summary>
+        public void Submenu(string text, Action<MenuBuilder> fill)
+        {
+            var submenu = new MenuBuilder();
+            fill(submenu);
+            Win32.AppendMenuW(_root, Win32.MF_STRING | Win32.MF_POPUP | Win32.MF_BYPOSITION, submenu._root, text);
+        }
+
+        /// <summary>Shows the menu at the cursor. Returns the chosen command, or 0 when dismissed.</summary>
+        public Cmd ShowAtCursor(nint hwnd)
+        {
+            Win32.GetCursorPos(out POINT cursor);
+            return Show(hwnd, cursor.X, cursor.Y);
+        }
+
+        public Cmd Show(nint hwnd, int x, int y)
+        {
+            nint previous = Win32.GetForegroundWindow();
+            Win32.SetForegroundWindow(hwnd);            // popup menus need a foreground owner to close on outside clicks
+            int choice = Win32.TrackPopupMenuEx(_root, Win32.TPM_RETURNCMD | Win32.TPM_RIGHTBUTTON | Win32.TPM_NONOTIFY, x, y, hwnd, 0);
+            if (previous != 0 && previous != hwnd) Win32.SetForegroundWindow(previous);
+            return (Cmd)choice;
+        }
+
+        public void Dispose() => Win32.DestroyMenu(_root);
+    }
+}

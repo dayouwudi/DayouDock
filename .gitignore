@@ -1,0 +1,12 @@
+# build output
+bin/
+obj/
+dist/
+
+# test artifacts and downloads
+tools/out/
+.downloads/
+
+# editor / assistant session files
+.zcode/
+*.user

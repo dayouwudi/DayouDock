@@ -1,0 +1,245 @@
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+using DayouDock.Native;
+
+namespace DayouDock.Items;
+
+/// <summary>A top-level application window, the way the taskbar and Alt+Tab see it.</summary>
+internal sealed class AppWindow(nint hwnd, string title, string key, uint processId)
+{
+    public nint Hwnd { get; } = hwnd;
+    public uint ProcessId { get; } = processId;
+    public string Key { get; set; } = key;
+    public string Title { get; set; } = title;
+    public Rectangle Bounds { get; set; }
+    public bool Minimized { get; set; }
+    public long LastActive { get; set; }
+}
+
+/// <summary>
+/// Tracks which application windows exist and which app they belong to. A scan is one EnumWindows pass
+/// (a fraction of a millisecond); WinEvent hooks only ask for scans when something changes, so a quiet
+/// desktop costs nothing. Hooks are out-of-context: no code is ever injected into other processes.
+/// </summary>
+internal sealed class RunningApps : IDisposable
+{
+    private static readonly HashSet<string> s_hiddenClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Shell_ChildWindow", "Windows.UI.Core.CoreWindow",
+        "Xaml_WindowedPopupClass", "SysShadow", "tooltips_class32", "ForegroundSticky", "SplashScreenCommonWindow",
+    };
+
+    private static readonly string[] s_hiddenAumids =
+    [
+        "ShellExperienceHost", "StartMenuExperienceHost", "Client.CBS", "Windows.Search", "InputApp", "LockApp",
+        "Windows.WidgetsPlatform", "Microsoft.Windows.ShellHost", "ApplicationSeparator", "CrossDevice",
+    ];
+
+    private static readonly uint[] s_events =
+    [
+        Win32.EVENT_SYSTEM_FOREGROUND, Win32.EVENT_SYSTEM_MINIMIZESTART, Win32.EVENT_SYSTEM_MINIMIZEEND,
+        Win32.EVENT_OBJECT_SHOW, Win32.EVENT_OBJECT_HIDE, Win32.EVENT_OBJECT_DESTROY,
+        Win32.EVENT_OBJECT_CLOAKED, Win32.EVENT_OBJECT_UNCLOAKED, Win32.EVENT_OBJECT_LOCATIONCHANGE,
+    ];
+
+    private readonly Dictionary<nint, AppWindow> _windows = new();
+    private readonly Dictionary<uint, string> _processPaths = new();
+    private readonly WinEventDelegate _hookProc;      // rooted for as long as the hooks exist
+    private readonly uint _ownProcessId = (uint)Environment.ProcessId;
+    private readonly List<nint> _hooks = new();
+    private readonly object _gate = new();                // scans never run twice at once (UI thread vs. the first scan)
+    private long _activeStamp;
+
+    /// <summary>Something happened; the owner should schedule a (debounced) <see cref="Scan"/>. False when only window positions moved.</summary>
+    public event Action<bool>? Invalidated;
+
+    /// <summary>Raised after every scan.</summary>
+    public event Action? Scanned;
+
+    /// <summary>Raised after a scan when the set of windows, their state, or their position changed.</summary>
+    public event Action? Changed;
+
+    public IReadOnlyCollection<AppWindow> Windows => _windows.Values;
+    public nint ForegroundWindow { get; private set; }
+
+    public RunningApps() => _hookProc = OnWinEvent;
+
+    /// <summary>Installs the hooks; they are what asks for scans from now on.</summary>
+    public void Start()
+    {
+        foreach (uint evt in s_events)
+        {
+            nint hook = Win32.SetWinEventHook(evt, evt, 0, _hookProc, 0, 0, Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS);
+            if (hook != 0) _hooks.Add(hook);
+        }
+        ForegroundWindow = Win32.GetForegroundWindow();
+    }
+
+    /// <summary>
+    /// Runs one enumeration on a short-lived thread and returns the thread so the owner can wait for it. Raises nothing:
+    /// the owner raises <see cref="Scanned"/> on its own thread afterwards. Only the first scan at startup uses this,
+    /// so it overlaps the icon work instead of stalling the dock right after it appears.
+    /// </summary>
+    public Thread StartBackgroundScan()
+    {
+        var thread = new Thread(() => Scan(raiseEvents: false)) { IsBackground = true, Name = "DayouDock.firstScan" };
+        thread.Start();
+        return thread;
+    }
+
+    private void OnWinEvent(nint hook, uint evtType, nint hwnd, int idObject, int idChild, uint thread, uint time)
+    {
+        if (idObject != Win32.OBJID_WINDOW) return;     // child controls and carets fire these too; ignore them
+        if (evtType == Win32.EVENT_SYSTEM_FOREGROUND)
+        {
+            ForegroundWindow = hwnd;
+            if (_windows.TryGetValue(hwnd, out var active)) active.LastActive = ++_activeStamp;
+        }
+        Invalidated?.Invoke(evtType != Win32.EVENT_OBJECT_LOCATIONCHANGE);
+    }
+
+    /// <summary>
+    /// Re-enumerates every application window, then raises <see cref="Scanned"/> and, if needed, <see cref="Changed"/>.
+    /// <paramref name="raiseEvents"/> is false only for the background first scan, whose owner raises them itself.
+    /// </summary>
+    public void Scan(bool raiseEvents = true)
+    {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool changed;
+        int count;
+        lock (_gate) count = ScanCore(out changed);
+        if (raiseEvents)
+        {
+            Scanned?.Invoke();
+            if (changed) Changed?.Invoke();
+        }
+        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        if (ms > 2) Log.Info($"window scan took {ms:F1} ms ({count} windows)");
+    }
+
+    /// <summary>One enumeration pass. Returns how many windows were found, and whether anything the dock draws changed.</summary>
+    private int ScanCore(out bool changed)
+    {
+        changed = false;
+        var fresh = new List<AppWindow>(64);
+
+        Win32.EnumWindows((hwnd, _) =>
+        {
+            if (IsAppWindow(hwnd, out AppWindow? window) && window is not null) fresh.Add(window);
+            return true;
+        }, 0);
+
+        foreach (var window in fresh)
+        {
+            if (_windows.TryGetValue(window.Hwnd, out var old) && old.Key == window.Key)
+            {
+                window.LastActive = old.LastActive;
+                changed |= old.Title != window.Title || old.Minimized != window.Minimized || old.Bounds != window.Bounds;
+            }
+            else changed = true;                           // new window, or it changed identity
+            _windows[window.Hwnd] = window;
+        }
+
+        changed |= _windows.Count != fresh.Count;
+        if (changed || _windows.Count != fresh.Count)
+        {
+            var alive = new HashSet<nint>(fresh.Select(w => w.Hwnd));
+            foreach (nint gone in _windows.Keys.Where(h => !alive.Contains(h)).ToArray()) _windows.Remove(gone);
+        }
+
+        var livePids = new HashSet<uint>(fresh.Select(w => w.ProcessId));
+        foreach (uint stale in _processPaths.Keys.Where(p => !livePids.Contains(p)).ToArray()) _processPaths.Remove(stale);
+
+        return fresh.Count;
+    }
+
+    /// <summary>Decides whether a top-level window counts as an application window, and which app it belongs to.</summary>
+    internal bool IsAppWindow(nint hwnd, out AppWindow? window)
+    {
+        window = null;
+        if (hwnd == 0 || !Win32.IsWindowVisible(hwnd)) return false;
+        uint threadId = Win32.GetWindowThreadProcessId(hwnd, out uint processId);
+        if (processId == 0 || processId == _ownProcessId) return false;
+
+        var className = new StringBuilder(128);
+        Win32.GetClassNameW(hwnd, className, className.Capacity);
+        string cls = className.ToString();
+        if (s_hiddenClasses.Contains(cls)) return false;
+
+        const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
+        int exStyle = (int)Win32.GetWindowLongPtrW(hwnd, Win32.GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) return false;
+        if (Win32.GetAncestor(hwnd, Win32.GA_ROOTOWNER) != hwnd) return false;
+        if (Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
+
+        string title = TitleOf(hwnd);
+        if (title.Length == 0 && cls != "ApplicationFrameWindow") return false;
+
+        string key = KeyFor(hwnd, processId, cls);
+        if (key.Length == 0) return false;
+
+        Win32.GetWindowRect(hwnd, out RECT bounds);
+        bool minimized = Win32.IsIconic(hwnd);
+        window = new AppWindow(hwnd, title, key, processId)
+        {
+            Bounds = minimized ? Rectangle.Empty : bounds,
+            Minimized = minimized,
+            LastActive = hwnd == ForegroundWindow ? ++_activeStamp : 0,
+        };
+        return true;
+    }
+
+    private string KeyFor(nint hwnd, uint processId, string cls)
+    {
+        nint aumidPtr = Win32.GetPropW(hwnd, "System.AppUserModel.ID");
+        string aumid = aumidPtr == 0 ? "" : Marshal.PtrToStringUni(aumidPtr) ?? "";
+        if (aumid.Length > 0 && Array.Exists(s_hiddenAumids, a => aumid.Contains(a, StringComparison.OrdinalIgnoreCase))) return "";
+
+        string path = ProcessPath(processId);
+
+        // Store apps are hosted by ApplicationFrameHost and identified by their AUMID.
+        if (cls == "ApplicationFrameWindow" || path.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase))
+            return aumid.Length > 0 ? aumid : path;
+
+        // Every Explorer folder window counts as the one "Explorer" item; other Explorer shells are ignored.
+        if (string.Equals(Path.GetFileName(path), "explorer.exe", StringComparison.OrdinalIgnoreCase))
+            return cls == "CabinetWClass" ? "explorer" : "";
+
+        return path.Length > 0 ? path : aumid;
+    }
+
+    private string ProcessPath(uint processId)
+    {
+        if (_processPaths.TryGetValue(processId, out string? cached)) return cached;
+        string path = "";
+        nint process = Win32.OpenProcess(Win32.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (process != 0)
+        {
+            try
+            {
+                var buffer = new StringBuilder(1024);
+                uint size = (uint)buffer.Capacity;
+                if (Win32.QueryFullProcessImageNameW(process, 0, buffer, ref size) && size > 0) path = buffer.ToString(0, (int)size);
+            }
+            finally { Win32.CloseHandle(process); }
+        }
+        _processPaths[processId] = path;
+        return path;
+    }
+
+    private static string TitleOf(nint hwnd)
+    {
+        int length = Win32.GetWindowTextLengthW(hwnd);
+        if (length <= 0) return "";
+        var buffer = new StringBuilder(Math.Min(length + 1, 512));
+        Win32.GetWindowTextW(hwnd, buffer, buffer.Capacity);
+        return buffer.ToString();
+    }
+
+    public void Dispose()
+    {
+        foreach (nint hook in _hooks) Win32.UnhookWinEvent(hook);
+        _hooks.Clear();
+    }
+}
