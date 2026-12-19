@@ -34,6 +34,18 @@ internal static class Program
             File.WriteAllText(args[2], $"{(ok ? "ok" : "failed")}: error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
             return ok ? 0 : 1;
         }
+        if (args.Length > 3 && args[0] == "--icon")
+        {
+            // Development aid: the picture the shell hands out for one item at one size, saved as it came (no tile
+            // built around it).
+            int size = int.TryParse(args[2], out int askedIcon) ? askedIcon : 256;
+            System.Drawing.Bitmap? icon = IconLoader.Load(args[1], size);
+            if (icon is null) { Console.WriteLine($"no icon for '{args[1]}' at {size}"); return 1; }
+            int width = icon.Width, height = icon.Height;
+            using (icon) icon.Save(args[3], System.Drawing.Imaging.ImageFormat.Png);
+            Console.WriteLine($"saved {width}x{height} (asked {size}) -> {args[3]}");
+            return 0;
+        }
         if (args.Length > 1 && args[0] == "--apps")
         {
             // Development aid: dump the Start menu's app list, as the dock resolves each entry, to a tab-separated file.
@@ -67,7 +79,7 @@ internal static class Program
             return 0;
         }
 
-        if (args.Length > 1 && (args[0] == "--preview" || args[0] == "--picker-preview"))
+        if (args.Length > 1 && (args[0] == "--preview" || args[0] == "--picker-preview" || args[0] == "--more-preview"))
         {
             // Development aid: build everything off-screen, save a picture, exit. Does not need a visible desktop, and
             // runs beside a dock that is already running (it never enters the message loop).
@@ -78,7 +90,7 @@ internal static class Program
             {
                 preview.Start();
                 if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value);
-                else preview.PreviewPicker(args[1], Math.Max(0, value));
+                else preview.PreviewPicker(args[1], Math.Max(0, value), args[0] == "--more-preview" ? SheetMode.More : SheetMode.Add);
             }
             return 0;
         }

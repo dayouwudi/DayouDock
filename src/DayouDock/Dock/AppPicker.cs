@@ -4,6 +4,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using DayouDock.Config;
 using DayouDock.Items;
 using DayouDock.Native;
 using DayouDock.Platform;
@@ -11,12 +12,16 @@ using DayouDock.Rendering;
 
 namespace DayouDock.Dock;
 
+/// <summary>What a sheet shows: every installed app, to keep them; or the apps kept in "more apps", to open them.</summary>
+internal enum SheetMode { Add, More }
+
 /// <summary>
-/// The "add apps" sheet: every installed app on frosted glass, in the order of the Start menu. A click pins the app.
-/// Like the dock it is a layered window that never takes focus and draws only while something moves. The shell takes
-/// a moment to say what an app is and to draw its icon, so a thread of its own reads the entries—those in view
-/// first—and hands them over a few at a time; the sheet itself never waits for it. Closed, it keeps what it learned
-/// about the apps (what they are, no pictures).
+/// A sheet of app icons on frosted glass. Like the dock it is a layered window that never takes focus and draws only
+/// while something moves. In the adding mode it lists every installed app in the order of the Start menu: a click keeps
+/// the app on the dock, a right-click keeps it in the "more apps" sheet. In the other mode it lists those very apps,
+/// and a click opens one. The shell takes a moment to say what an app is and to draw its icon, so a thread of its own
+/// reads the entries—those in view first—and hands them over a few at a time; the sheet itself never waits for it.
+/// Closed, it keeps what it learned about the apps (what they are, no pictures).
 /// </summary>
 internal sealed class AppPicker : IDisposable
 {
@@ -48,7 +53,8 @@ internal sealed class AppPicker : IDisposable
         public ItemInfo? Info => Read.Info;
         public bool Failed => Read.Failed;
         public Bitmap? Icon => Read.Icon;
-        public bool Pinned { get; set; }
+        public AppGroup? Where { get; set; }        // kept on the dock, in the "more apps" sheet, or nowhere
+        public bool Running { get; set; }
     }
 
     private readonly DockApp _dock;
@@ -62,16 +68,19 @@ internal sealed class AppPicker : IDisposable
         Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
         FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter,
     };
+    private readonly StringFormat _note = new() { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
     private readonly StringFormat _plain = new()
     {
         LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.None,
     };
 
+    private SheetMode _mode;
     // The app list and what was learned about each app. The reader thread writes them and this thread reads them
     // between openings; _gate makes the hand-overs safe.
     private readonly object _gate = new();
     private readonly Dictionary<string, Entry> _known = new(StringComparer.OrdinalIgnoreCase);   // by target
-    private List<InstalledApp>? _catalog;      // apps from the last reading; read again when it grows old
+    private List<InstalledApp>? _catalog;      // installed apps from the last reading; read again when it grows old
+    private List<InstalledApp> _kept = new();  // what the "more apps" sheet lists; asked for at every opening
     private long _catalogReadAt;
     private bool _listWanted, _iconsWanted, _reading;
     private int _focus;                        // first tile that will be in view: the reader starts there
@@ -92,7 +101,7 @@ internal sealed class AppPicker : IDisposable
     private int Rows => (_tiles.Count + _columns - 1) / Math.Max(1, _columns);
 
     // State.
-    private bool _open, _closing;
+    private bool _open, _closing, _menuOpen;
     private float _fade, _scroll, _scrollTarget;
     private double _lastFrame = -1;
     private int _hover;                        // tile under the pointer; CloseButton when it is the ✕
@@ -113,9 +122,14 @@ internal sealed class AppPicker : IDisposable
 
     // ---------------------------------------------------------------- lifetime
 
-    public void Show()
+    public void Show(SheetMode mode = SheetMode.Add)
     {
-        if (_open) return;
+        if (_open)
+        {
+            if (!_closing && _mode == mode) return;
+            FinishClose();   // asked for the other sheet, or again while it is fading out: start over at once
+        }
+        _mode = mode;
         _open = true;
         _closing = false;
         _hover = -1;
@@ -125,29 +139,40 @@ internal sealed class AppPicker : IDisposable
         _clock.Restart();
         _lastFrame = -1;
 
-        Place();
+        List<InstalledApp> kept = _dock.MoreApps();
+        Place(mode == SheetMode.More ? kept.Count : -1);
         _sheet?.Dispose();
         _sheet = _dock.BuildSheet(_window.Bounds, _sheetRect, Radius);
         EnsureFonts();
 
         _tiles.Clear();
-        bool list;
+        bool list = false;
         lock (_gate)
         {
             _iconsWanted = true;
             _focus = 0;
-            // What was read before is shown at once; the list itself is read again once it has grown old.
-            list = _listWanted || _catalog is null || Environment.TickCount64 - _catalogReadAt > CatalogLifetimeMs;
-            _listWanted = list;
-            if (_catalog is { } known) Fill(known, freshList: false);
+            if (_mode == SheetMode.More)
+            {
+                _kept = kept;
+                Fill(kept, freshList: false);
+            }
+            else
+            {
+                // What was read before is shown at once; the list itself is read again once it has grown old.
+                list = _listWanted || _catalog is null || Environment.TickCount64 - _catalogReadAt > CatalogLifetimeMs;
+                _listWanted = list;
+                if (_catalog is { } known) Fill(known, freshList: false);
+            }
             StartReaderNoLock();
         }
         _listing = list;
         Render();
         _window.Show();
         _pump.RequestFrame();
-        Log.Info($"app sheet: opened above the dock at {_window.Bounds}");
+        Log.Info($"app sheet: {Name(_mode)} opened above the dock at {_window.Bounds}");
     }
+
+    private static string Name(SheetMode mode) => mode == SheetMode.Add ? "the add-apps sheet" : "the more-apps sheet";
 
     /// <summary>Fades the sheet out and releases what it was holding.</summary>
     public void Close()
@@ -163,7 +188,7 @@ internal sealed class AppPicker : IDisposable
 
     private void FinishClose()
     {
-        Log.Info("app sheet: closed");
+        Log.Info($"app sheet: {Name(_mode)} closed");
         _window.Hide();
         _open = false;
         _closing = false;
@@ -207,13 +232,20 @@ internal sealed class AppPicker : IDisposable
         if (_reading || _disposed) return;
         _reading = true;
         _reader = new Thread(ReadLoop) { IsBackground = true, Name = "DayouDock.appReader" };
+        // Shell calls need a COM apartment on this thread, and the runtime has to be the one to set it up: when only
+        // COM itself is told (CoInitializeEx), the shell hands this thread a blank stand-in icon for items whose
+        // icon lives in an app package, such as the Settings app.
+        _reader.SetApartmentState(ApartmentState.STA);
         _reader.Start();
     }
+
+    /// <summary>What the sheet lists right now: the apps it keeps, or every installed app.</summary>
+    private List<InstalledApp>? ListingNoLock => _mode == SheetMode.More ? _kept : _catalog;
 
     /// <summary>The entry to read next: the first unread one, counting from the tile in view. Null when there is none.</summary>
     private InstalledApp? NextToReadNoLock(int count)
     {
-        if (!_iconsWanted || _catalog is not { Count: > 0 } catalog) return null;
+        if (!_iconsWanted || ListingNoLock is not { Count: > 0 } catalog) return null;
         count = Math.Min(count, catalog.Count);
         for (int offset = 0; offset < count; offset++)
         {
@@ -231,69 +263,64 @@ internal sealed class AppPicker : IDisposable
     {
         bool finished = false;
         int read = 0;
-        Win32.CoInitializeEx(0, 2 /* COINIT_APARTMENTTHREADED */);   // shell calls need a COM apartment on this thread
-        try
+        var batch = new List<string>(BatchEntries);
+        long posted = _clock.ElapsedMilliseconds;
+        while (true)
         {
-            var batch = new List<string>(BatchEntries);
-            long posted = _clock.ElapsedMilliseconds;
-            while (true)
+            InstalledApp? next;
+            lock (_gate)
             {
-                InstalledApp? next;
-                lock (_gate)
-                {
-                    next = NextToReadNoLock(_screen);   // what is in view comes before anything else
-                    if (next is null)
-                    {
-                        if (_listWanted) _listWanted = false;   // taken over below
-                        else
-                        {
-                            next = NextToReadNoLock(int.MaxValue);
-                            if (next is null) { _reading = false; finished = _iconsWanted; break; }
-                        }
-                    }
-                }
+                next = NextToReadNoLock(_screen);   // what is in view comes before anything else
                 if (next is null)
                 {
-                    // The list takes the shell a moment; the sheet shows "reading the app list…" meanwhile.
-                    List<InstalledApp> apps;
-                    try { apps = InstalledApps.Enumerate(); }
-                    catch (Exception ex) { Log.Error($"app sheet: could not read the app list: {ex.Message}"); apps = []; }
-                    lock (_gate) { _catalog = apps; _catalogReadAt = Environment.TickCount64; }
-                    Post(WM_APP.PickerApps, apps);
-                    batch.Clear();
-                    posted = _clock.ElapsedMilliseconds;
-                    continue;
-                }
-
-                Entry entry = ReadEntry(next);
-                read++;
-                lock (_gate)
-                {
-                    _known[next.Target] = entry;
-                    if (!_iconsWanted)
+                    if (_listWanted) _listWanted = false;   // taken over below
+                    else
                     {
-                        // Closed while this entry was being read: the picture is not wanted, what the app is stays.
-                        entry.Icon?.Dispose();
-                        entry.Icon = null;
-                        _reading = false;
-                        return;
+                        next = NextToReadNoLock(int.MaxValue);
+                        if (next is null) { _reading = false; finished = _iconsWanted; break; }
                     }
                 }
-                batch.Add(next.Target);
-                long now = _clock.ElapsedMilliseconds;
-                // A few entries per message: the sheet redraws a handful of times a moment, and stays free to scroll.
-                if (batch.Count >= BatchEntries || now - posted >= BatchMs)
+            }
+            if (next is null)
+            {
+                // The list takes the shell a moment; the sheet shows "reading the app list…" meanwhile.
+                List<InstalledApp> apps;
+                try { apps = InstalledApps.Enumerate(); }
+                catch (Exception ex) { Log.Error($"app sheet: could not read the app list: {ex.Message}"); apps = []; }
+                lock (_gate) { _catalog = apps; _catalogReadAt = Environment.TickCount64; }
+                Post(WM_APP.PickerApps, apps);
+                batch.Clear();
+                posted = _clock.ElapsedMilliseconds;
+                continue;
+            }
+
+            Entry entry = ReadEntry(next);
+            read++;
+            lock (_gate)
+            {
+                _known[next.Target] = entry;
+                if (!_iconsWanted)
                 {
-                    Post(WM_APP.PickerIcons, batch);
-                    batch = new List<string>(BatchEntries);
-                    posted = now;
+                    // Closed while this entry was being read: the picture is not wanted, what the app is stays.
+                    entry.Icon?.Dispose();
+                    entry.Icon = null;
+                    _reading = false;
+                    return;
                 }
             }
-            // A run ends with a partial batch: those entries were read too, and must not stay unread on the sheet.
-            if (batch.Count > 0) Post(WM_APP.PickerIcons, batch);
-            if (finished) Log.Info($"app sheet: every entry read, {_clock.ElapsedMilliseconds} ms after opening");
+            batch.Add(next.Target);
+            long now = _clock.ElapsedMilliseconds;
+            // A few entries per message: the sheet redraws a handful of times a moment, and stays free to scroll.
+            if (batch.Count >= BatchEntries || now - posted >= BatchMs)
+            {
+                Post(WM_APP.PickerIcons, batch);
+                batch = new List<string>(BatchEntries);
+                posted = now;
+            }
         }
-        finally { Win32.CoUninitialize(); }
+        // A run ends with a partial batch: those entries were read too, and must not stay unread on the sheet.
+        if (batch.Count > 0) Post(WM_APP.PickerIcons, batch);
+        if (finished) Log.Info($"app sheet: every entry read, {_clock.ElapsedMilliseconds} ms after opening");
         // The thread must really be gone afterwards (it is started again when needed); this line says it got out.
         Log.Info($"app sheet: the reader is done ({read} entries read)");
     }
@@ -307,7 +334,7 @@ internal sealed class AppPicker : IDisposable
         try
         {
             // The stored picture goes by the app alone, so it comes first: what is in view looks right before the
-            // shell has finished saying what each app is (which only decides the "already in the dock" mark).
+            // shell has finished saying what each app is (which only decides the "already kept" mark).
             int size = Math.Max(8, (int)MathF.Round(_iconSize));
             Bitmap? stored = IconCache.Load(app.Target, size);
             entry.Info ??= ItemResolver.Resolve(app.Target, app.Name);
@@ -315,10 +342,11 @@ internal sealed class AppPicker : IDisposable
             if (entry.Info.IconSource.Length == 0) { stored?.Dispose(); return entry; }
             if (stored is not null) { entry.Icon = stored; return entry; }
 
-            bool small = size <= SmallTilePx;
-            using var icon = IconLoader.Load(entry.Info.IconSource, small ? SmallIconAsk : TileBuilder.MasterSize);
+            // The shell answers far faster for a 96-px icon than for the 256-px one, and a tile a few dozen pixels
+            // wide loses nothing by it.
+            using var icon = IconLoader.Load(entry.Info.IconSource, size <= SmallTilePx ? SmallIconAsk : TileBuilder.MasterSize);
             if (icon is null) { entry.NoIcon = true; return entry; }   // not asked again at every opening
-            using var master = TileBuilder.BuildMaster(icon, small ? SmallMaster : TileBuilder.MasterSize);
+            using var master = TileBuilder.BuildMaster(icon, size <= SmallTilePx ? SmallMaster : TileBuilder.MasterSize);
             entry.Icon = Imaging.Scale(master, size, size);
             IconCache.Store(app.Target, size, entry.Icon);
         }
@@ -351,7 +379,8 @@ internal sealed class AppPicker : IDisposable
         List<InstalledApp> apps = Take<List<InstalledApp>>(payload);
         _listing = false;
         Log.Info($"app sheet: {apps.Count} apps read, {_clock.ElapsedMilliseconds} ms after opening");
-        if (!_open) return;
+        // Read for the adding sheet. If the other sheet is up by now, the list is kept for the next opening.
+        if (!_open || _mode != SheetMode.Add) return;
         Fill(apps, freshList: true);
         Render();
         _pump.RequestFrame();
@@ -385,7 +414,7 @@ internal sealed class AppPicker : IDisposable
         foreach (InstalledApp app in apps) present.Add(app.Target);
         lock (_gate)
         {
-            // After a fresh reading, entries that are gone are forgotten, and failures are tried again.
+            // After a fresh reading of the installed apps, entries that are gone are forgotten, and failures are tried again.
             if (freshList)
                 foreach (var pair in _known.ToArray())
                     if (!present.Contains(pair.Key) || pair.Value.Failed || pair.Value.NoIcon) { pair.Value.Icon?.Dispose(); _known.Remove(pair.Key); }
@@ -393,10 +422,10 @@ internal sealed class AppPicker : IDisposable
             foreach (InstalledApp app in apps)
             {
                 if (!_known.TryGetValue(app.Target, out Entry? entry)) _known[app.Target] = entry = new Entry();
+                // What the dock already knows about an app it keeps is used as it is: no need to ask the shell again.
+                if (_mode == SheetMode.More) entry.Info ??= _dock.InfoFor(app.Target);
                 var tile = new Tile(app, entry);
-                // Pinned from this very entry: known at once. Pinned some other way (the program itself, a shortcut):
-                // known once the reader has said what the entry is.
-                tile.Pinned = _dock.IsPinned(entry.Info?.Key ?? "", app.Target);
+                Mark(tile);
                 if (!entry.Failed) tiles.Add(tile);
             }
             _tiles.Clear();
@@ -406,7 +435,7 @@ internal sealed class AppPicker : IDisposable
         _screen = _columns * ((int)(_viewportH / _pitchY) + 1);
     }
 
-    /// <summary>Shows an entry that has been read, and says whether the app is in the dock.</summary>
+    /// <summary>Shows an entry that has been read.</summary>
     private void Adopt(Tile tile, Entry entry)
     {
         if (!ReferenceEquals(tile.Read, entry))
@@ -415,7 +444,14 @@ internal sealed class AppPicker : IDisposable
             tile.Read.Icon?.Dispose();
             tile.Read = entry;
         }
-        tile.Pinned = tile.Info is not null && _dock.IsPinned(tile.Info.Key, tile.App.Target);
+        Mark(tile);
+    }
+
+    /// <summary>Says where the app is kept, as far as that is known, and whether it is running.</summary>
+    private void Mark(Tile tile)
+    {
+        tile.Where = _dock.GroupOf(tile.Info?.Key ?? "", tile.App.Target);
+        tile.Running = tile.Info is not null && _dock.IsRunning(tile.Info.Key);
     }
 
     /// <summary>Tells the reader where to start once the scroll settles: the first tile that will be in view.</summary>
@@ -427,8 +463,11 @@ internal sealed class AppPicker : IDisposable
 
     // ---------------------------------------------------------------- layout
 
-    /// <summary>Sizes the sheet for the monitor and the dock: as wide as the screen allows, with as many rows as fit above the dock.</summary>
-    private void Place()
+    /// <summary>
+    /// Sizes the sheet for the monitor and the dock: as wide as the screen allows, with as many rows as fit above the
+    /// dock. A sheet that lists <paramref name="count"/> apps only takes the rows they fill.
+    /// </summary>
+    private void Place(int count = -1)
     {
         Rectangle work = _dock.WorkArea, dock = _dock.DockBounds;
         bool vertical = dock.Height > work.Height / 2;   // dock on the left or right edge: full height is free
@@ -449,7 +488,8 @@ internal sealed class AppPicker : IDisposable
 
         float available = vertical ? work.Height : dock.Top - work.Top - DockGap * s;
         float maxSheetH = Math.Max(3 * _pitchY + HeaderH * s, available - 2 * _margin);
-        int rows = Math.Clamp((int)((maxSheetH - HeaderH * s - SidePad * s + TileGapY * s) / _pitchY), 3, 9);
+        int fit = Math.Clamp((int)((maxSheetH - HeaderH * s - SidePad * s + TileGapY * s) / _pitchY), 3, 9);
+        int rows = count < 0 ? fit : Math.Clamp((int)MathF.Ceiling(count / (float)_columns), 1, fit);
         float height = HeaderH * s + rows * _pitchY - TileGapY * s + SidePad * s;
 
         float windowW = (float)Math.Ceiling(width + 2 * _margin), windowH = (float)Math.Ceiling(height + 2 * _margin);
@@ -537,6 +577,9 @@ internal sealed class AppPicker : IDisposable
                 }
                 return 0;
             case WM.RBUTTONUP:
+                // On a tile the button means something; anywhere else it closes the sheet.
+                if (OnRightClick(LayeredWindow.MousePoint(lParam))) return 0;
+                Close(); return 0;
             case WM.MBUTTONUP: Close(); return 0;
             case WM.MOUSEWHEEL:
                 Win32.KillTimer(_window.Handle, (nint)TimerId.Close);   // being scrolled means it is in use
@@ -575,9 +618,60 @@ internal sealed class AppPicker : IDisposable
     {
         // Like a menu: going elsewhere dismisses it, after a short grace so a slip of the pointer does not.
         // (Automated tests set GLASSDOCK_TEST_HOLD=1 so that the real pointer cannot close the sheet under them.)
-        if (_dragging || !_open || _closing || Environment.GetEnvironmentVariable("GLASSDOCK_TEST_HOLD") == "1") return;
+        if (_menuOpen || _dragging || !_open || _closing || Environment.GetEnvironmentVariable("GLASSDOCK_TEST_HOLD") == "1") return;
         Win32.SetTimer(_window.Handle, (nint)TimerId.Close, CloseGraceMs, 0);
         if (_hover != -1) { _hover = -1; Render(); }
+    }
+
+    /// <summary>A short grow-and-shrink of a tile, to answer a click.</summary>
+    private void Pop(int index)
+    {
+        _popIndex = index;
+        _popStart = _clock.Elapsed.TotalSeconds;
+        Render();
+        _pump.RequestFrame();
+    }
+
+    /// <summary>Reads an entry on the spot, for a click that came before the reader got to it. False when the entry is unusable.</summary>
+    private bool ReadNow(Tile tile)
+    {
+        Entry entry = ReadEntry(tile.App);
+        lock (_gate) { _known[tile.App.Target] = entry; Adopt(tile, entry); }
+        if (!tile.Failed) return true;
+        _tiles.Remove(tile);
+        _hover = -1;
+        Render();
+        return false;
+    }
+
+    /// <summary>Right-click on a tile: keep the app in the sheet (adding mode), or offer to move or remove it (other mode).</summary>
+    private bool OnRightClick(Point p)
+    {
+        int index = HitTest(p);
+        if (index < 0) return false;
+        Tile tile = _tiles[index];
+        if (_mode == SheetMode.Add)
+        {
+            if ((tile.Read.Unread && !ReadNow(tile)) || tile.Where == AppGroup.More) return true;
+            _dock.Pin(tile.App.Target, tile.App.Name, AppGroup.More);
+            Log.Info($"app sheet: kept '{tile.App.Name}' in more apps");
+            Mark(tile);
+            Pop(index);
+            return true;
+        }
+
+        // The menu of a kept app. While it is up the pointer may well leave the sheet, which must not close under it.
+        _menuOpen = true;
+        Win32.KillTimer(_window.Handle, (nint)TimerId.Close);
+        try { _dock.ShowMoreItemMenu(_window.Handle, tile.App.Target); }
+        finally { _menuOpen = false; }
+        if (!_open || _closing) return true;
+        // The app may have moved to the dock or been dropped: take the list from the dock again.
+        lock (_gate) { _kept = _dock.MoreApps(); Fill(_kept, freshList: false); }
+        _hover = -1;
+        Render();
+        _pump.RequestFrame();
+        return true;
     }
 
     private void Pick(Point p)
@@ -586,21 +680,23 @@ internal sealed class AppPicker : IDisposable
         if (index == CloseButtonHover) { Close(); return; }
         if (index < 0) return;
         Tile tile = _tiles[index];
-        if (tile.Read.Unread)
+        if (tile.Read.Unread && !ReadNow(tile)) return;
+        if (tile.Failed) return;
+
+        if (_mode == SheetMode.More)
         {
-            // Clicked before the reader got to it. It reads what is in view first, so this is rare: read the entry now.
-            Entry entry = ReadEntry(tile.App);
-            lock (_gate) { _known[tile.App.Target] = entry; Adopt(tile, entry); }
-            if (tile.Failed) { _tiles.RemoveAt(index); _hover = -1; Render(); return; }
+            Log.Info($"app sheet: opening '{tile.App.Name}'");
+            Pop(index);
+            _dock.OpenFromMore(tile.App.Target);
+            Close();
+            return;
         }
-        if (tile.Info is null || tile.Pinned) return;
-        _dock.Pin(tile.App.Target, tile.App.Name);
+        // A click keeps the app on the dock; one that is kept in the sheet moves here.
+        if (tile.Info is null || tile.Where == AppGroup.Dock) return;
+        _dock.Pin(tile.App.Target, tile.App.Name, AppGroup.Dock);
         Log.Info($"app sheet: pinned '{tile.App.Name}'");
-        tile.Pinned = true;
-        _popIndex = index;
-        _popStart = _clock.Elapsed.TotalSeconds;
-        Render();
-        _pump.RequestFrame();
+        Mark(tile);
+        Pop(index);
     }
 
     // ---------------------------------------------------------------- animation & drawing
@@ -636,6 +732,7 @@ internal sealed class AppPicker : IDisposable
         using var g = _window.BeginDraw(InterpolationMode.Bilinear);
         g.DrawImageUnscaled(_sheet, 0, 0);
 
+        bool adding = _mode == SheetMode.Add;
         bool dark = _dock.DarkTheme;
         int a = (int)Math.Clamp(_fade * 255, 0, 255);
         var text = Color.FromArgb(a, dark ? Color.White : Color.FromArgb(26, 28, 32));
@@ -646,14 +743,15 @@ internal sealed class AppPicker : IDisposable
         using (var titleBrush = new SolidBrush(text))
         {
             var titleBox = new RectangleF(_sheetRect.Left + SidePad * _dpi, _sheetRect.Top, _sheetRect.Width * 0.5f, HeaderH * _dpi);
-            g.DrawString("添加到程序坞", _titleFont!, titleBrush, titleBox, _plain);
+            g.DrawString(adding ? "添加应用" : "更多应用", _titleFont!, titleBrush, titleBox, _plain);
         }
         using (var hintBrush = new SolidBrush(faint))
         {
             var hintBox = new RectangleF(_sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f, _sheetRect.Top,
                 _closeButton.Left - 16 * _dpi - (_sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f), HeaderH * _dpi);
             using var rightAligned = new StringFormat(_plain) { Alignment = StringAlignment.Far };
-            g.DrawString("点击图标即可添加 · 鼠标移开、右键或点 ✕ 关闭", _hintFont!, hintBrush, hintBox, rightAligned);
+            g.DrawString(adding ? "点击放到程序坞 · 右键放到更多应用 · 鼠标移开或点 ✕ 关闭" : "点击打开 · 右键管理 · 鼠标移开或点 ✕ 关闭",
+                _hintFont!, hintBrush, hintBox, rightAligned);
         }
         if (_hover == CloseButtonHover)
         {
@@ -670,9 +768,11 @@ internal sealed class AppPicker : IDisposable
 
         if (_tiles.Count == 0)
         {
-            using var note = new SolidBrush(faint);
+            using var brush = new SolidBrush(faint);
             var box = new RectangleF(_sheetRect.Left, _gridTop, _sheetRect.Width, _viewportH);
-            g.DrawString(_listing ? "正在读取应用列表…" : "没有读到应用列表。可以用右键菜单里的「添加文件或快捷方式…」手动选择。", _noteFont!, note, box, _centered);
+            g.DrawString(adding
+                ? _listing ? "正在读取应用列表…" : "没有读到应用列表。可以用右键菜单里的「添加文件或快捷方式…」手动选择。"
+                : "还没有放到“更多应用”的应用。\n右键程序坞 → “添加应用…”，在面板里对应用点右键，就会放到这里。", _noteFont!, brush, box, _note);
         }
         else
         {
@@ -690,10 +790,13 @@ internal sealed class AppPicker : IDisposable
         _window.Present((byte)a);
     }
 
+    /// <param name="glass">Colour of the hover highlight.</param>
     private void DrawTile(Graphics g, Tile tile, RectangleF rect, bool hovered, bool popping, Color text, Color glass)
     {
         float s = _dpi;
-        if (hovered && !tile.Pinned)
+        // In the adding sheet an app that is kept somewhere is shown, but quietly: it can only be moved, not added.
+        bool kept = _mode == SheetMode.Add && tile.Where is not null;
+        if (hovered && !kept)
         {
             using var path = Imaging.RoundedRect(new RectangleF(rect.X - 6 * s, rect.Y - 4 * s, rect.Width + 12 * s, rect.Height + 8 * s), 14 * s);
             g.FillPath(new SolidBrush(glass), path);
@@ -708,7 +811,7 @@ internal sealed class AppPicker : IDisposable
         }
         var iconRect = new RectangleF(rect.Left + (rect.Width - size) / 2f, rect.Top + (_iconSize - size) / 2f, size, size);
         if (tile.Icon is { } icon)
-            if (tile.Pinned) Imaging.DrawSubpixel(g, icon, iconRect, new RectangleF(0, 0, icon.Width, icon.Height), _dim);
+            if (kept) Imaging.DrawSubpixel(g, icon, iconRect, new RectangleF(0, 0, icon.Width, icon.Height), _dim);
             else g.DrawImage(icon, iconRect);
         else
         {
@@ -718,23 +821,41 @@ internal sealed class AppPicker : IDisposable
             g.FillPath(fill, shape);
             using var font = _dock.CreateFont(name, IconSize * 0.5f);
             using var brush = new SolidBrush(Color.FromArgb(200, 96, 100, 108));
-            g.DrawString(name[..1], font, brush, iconRect, _centered);
+            g.DrawString(name.Length > 0 ? name[..1] : "?", font, brush, iconRect, _centered);
         }
 
         var labelBox = new RectangleF(rect.Left, rect.Top + _iconSize + 5 * s, rect.Width, LabelH * s);
-        using (var label = new SolidBrush(tile.Pinned ? Color.FromArgb(text.A * 55 / 100, text) : text))
+        using (var label = new SolidBrush(kept ? Color.FromArgb(text.A * 55 / 100, text) : text))
             g.DrawString(name, LabelFont(name), label, labelBox, _centered);
 
-        if (tile.Pinned)
+        (float cx, float cy) = (iconRect.Right - 3 * s, iconRect.Bottom - 3 * s);
+        float radius = 8.5f * s;
+        if (kept && tile.Where == AppGroup.Dock)
         {
-            // A small blue check at the corner of the icon: "already in the dock".
-            float radius = 8.5f * s;
-            (float cx, float cy) = (iconRect.Right - 3 * s, iconRect.Bottom - 3 * s);
+            // A small blue check at the corner of the icon: "already on the dock".
             using var badge = new SolidBrush(Color.FromArgb(text.A, 0, 120, 215));
             g.FillEllipse(badge, cx - radius, cy - radius, 2 * radius, 2 * radius);
             using var pen = new Pen(Color.FromArgb(text.A, Color.White), 1.9f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round };
             g.DrawLine(pen, cx - 3.6f * s, cy + 0.2f * s, cx - 0.8f * s, cy + 3.0f * s);
             g.DrawLine(pen, cx - 0.8f * s, cy + 3.0f * s, cx + 4.0f * s, cy - 3.2f * s);
+        }
+        else if (kept && tile.Where == AppGroup.More)
+        {
+            // A small grid at the corner of the icon: "kept in more apps".
+            using var badge = new SolidBrush(Color.FromArgb(text.A, 96, 104, 120));
+            g.FillEllipse(badge, cx - radius, cy - radius, 2 * radius, 2 * radius);
+            using var dots = new SolidBrush(Color.FromArgb(text.A, Color.White));
+            float cell = 2.5f * s, pitch = 3.9f * s;
+            for (int row = 0; row < 2; row++)
+                for (int column = 0; column < 2; column++)
+                    g.FillRectangle(dots, cx - pitch / 2 - cell + column * pitch, cy - pitch / 2 - cell + row * pitch, cell, cell);
+        }
+        else if (tile.Running)
+        {
+            // Running: the same small light as on the dock, under the icon's corner.
+            using var light = new SolidBrush(Color.FromArgb(text.A * 70 / 100, _dock.DarkTheme ? Color.White : Color.FromArgb(20, 24, 32)));
+            float dot = 7 * s;
+            g.FillEllipse(light, cx - dot / 2, cy - dot / 2, dot, dot);
         }
     }
 
@@ -804,43 +925,47 @@ internal sealed class AppPicker : IDisposable
         if (!_open || prefix.Length == 0) return;
         Render();
         SavePictures(prefix);
-        Log.Info($"app sheet: snapshot {_tiles.Count} entries, {_tiles.Count(t => t.Info is not null)} read, {_tiles.Count(t => t.Icon is not null)} with an icon, hover {_hover}, scroll {_scroll:F0}/{MaxScroll:F0}, {_clock.ElapsedMilliseconds} ms after opening");
+        Log.Info($"app sheet: {Name(_mode)} snapshot {_tiles.Count} entries, {_tiles.Count(t => t.Info is not null)} read, {_tiles.Count(t => t.Icon is not null)} with an icon, " +
+            $"{_tiles.Count(t => t.Where == AppGroup.Dock)} on the dock, {_tiles.Count(t => t.Where == AppGroup.More)} in more apps, hover {_hover}, scroll {_scroll:F0}/{MaxScroll:F0}, {_clock.ElapsedMilliseconds} ms after opening");
     }
 
     /// <summary>
-    /// Development aid: lays the sheet out where it would appear, reads the app list and every entry, and
+    /// Development aid: lays the sheet out where it would appear, reads its list and every entry, and
     /// saves the surface alone and composited over the wallpaper, without showing the window.
     /// </summary>
-    public void Preview(string prefix, int scrollRows = 0)
+    public void Preview(string prefix, int scrollRows = 0, SheetMode mode = SheetMode.Add)
     {
+        _mode = mode;
         _open = true;
         _closing = false;
         _fade = 1;
         _hover = -1;
         _clock.Restart();
-        Place();
+        lock (_gate)
+        {
+            if (_mode == SheetMode.More) _kept = _dock.MoreApps();
+            else if (_catalog is null) _catalog = InstalledApps.Enumerate();
+            _catalogReadAt = Environment.TickCount64;
+        }
+        Place(_mode == SheetMode.More ? _kept.Count : -1);
         _sheet?.Dispose();
         _sheet = _dock.BuildSheet(_window.Bounds, _sheetRect, Radius);
         EnsureFonts();
-        lock (_gate)
-        {
-            if (_catalog is null) _catalog = InstalledApps.Enumerate();
-            _catalogReadAt = Environment.TickCount64;
-        }
-        Fill(_catalog!, freshList: true);
+        List<InstalledApp> apps = ListingNoLock!;
+        Fill(apps, freshList: _mode == SheetMode.Add);
         // A still picture should show the finished sheet, so every entry is read first, on this thread.
         foreach (Tile tile in _tiles.ToArray())
         {
             if (!tile.Read.Unread) continue;
-            Entry entry = ReadEntry(tile.App);
-            lock (_gate) { _known[tile.App.Target] = entry; Adopt(tile, entry); }
+            ReadNow(tile);
         }
-        _tiles.RemoveAll(t => t.Failed);
         _scroll = _scrollTarget = Math.Clamp(scrollRows * _pitchY, 0, MaxScroll);
         _hover = Math.Min(_tiles.Count - 1, scrollRows * _columns + 2);
         Render();
         SavePictures(prefix);
-        Log.Info($"app sheet preview: {_tiles.Count} tiles, unresolved {_tiles.Count(t => t.Info is null)}, without icon {_tiles.Count(t => t.Info is not null && t.Icon is null)}, pinned {_tiles.Count(t => t.Pinned)}, scroll {_scroll:F0}/{MaxScroll:F0}, {_columns} columns, {Rows} rows, read in {_clock.ElapsedMilliseconds} ms");
+        Log.Info($"app sheet preview ({Name(_mode)}): {_tiles.Count} tiles, unresolved {_tiles.Count(t => t.Info is null)}, without icon {_tiles.Count(t => t.Info is not null && t.Icon is null)}, " +
+            $"{_tiles.Count(t => t.Where == AppGroup.Dock)} on the dock, {_tiles.Count(t => t.Where == AppGroup.More)} in more apps, running {_tiles.Count(t => t.Running)}, " +
+            $"scroll {_scroll:F0}/{MaxScroll:F0}, {_columns} columns, {Rows} rows, read in {_clock.ElapsedMilliseconds} ms");
         _open = false;
         _tiles.Clear();
         lock (_gate)

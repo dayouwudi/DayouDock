@@ -7,6 +7,9 @@ public enum DockEdge { Bottom, Left, Right }
 
 public enum ShowMode { SmartHide, Always, AutoHide }
 
+/// <summary>Where a kept app lives: on the dock itself, or inside the "more apps" sheet.</summary>
+public enum AppGroup { Dock, More }
+
 public sealed class PinnedItem
 {
     /// <summary>Path, shortcut, URL, or shell parsing name (shell:…, ms-settings:…) to launch.</summary>
@@ -14,6 +17,9 @@ public sealed class PinnedItem
 
     /// <summary>Label override; null means "derive it from the target".</summary>
     public string? Name { get; set; }
+
+    /// <summary>On the dock, or in the "more apps" sheet. Files written before this existed have no such line: the dock.</summary>
+    public AppGroup Group { get; set; } = AppGroup.Dock;
 }
 
 public sealed partial class AppConfig

@@ -1,4 +1,7 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
+using DayouDock.Dock;
 using DayouDock.Native;
 
 namespace DayouDock;
@@ -35,14 +38,15 @@ internal static class Diagnostics
     }
 
     /// <summary>
-    /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the "add apps" sheet).
+    /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the add-apps sheet)
+    /// more (open the more-apps sheet)  zorder (print the visible top-level windows, front first).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta. Coordinates are window pixels.
     /// </summary>
     public static int Poke(string[] actions)
     {
         nint hwnd = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock");
-        if (hwnd == 0) return Fail("DayouDock is not running.");
+        if (hwnd == 0 && !actions.Contains("zorder")) return Fail("DayouDock is not running.");
         foreach (string action in actions)
         {
             int colon = action.IndexOf(':');
@@ -52,7 +56,24 @@ internal static class Diagnostics
             int x = parts.Length > 0 && int.TryParse(parts[0], out int px) ? px : 0;
             int y = parts.Length > 1 && int.TryParse(parts[1], out int py) ? py : 0;
             nint lParam = (nint)(uint)(ushort)x | ((nint)(uint)(ushort)y << 16);
+            if (verb == "zorder")
+            {
+                // Front to back. Where a window of ours sits in this list is what the desktop tests check.
+                Win32.EnumWindows((window, _) =>
+                {
+                    if (!Win32.IsWindowVisible(window)) return true;
+                    var name = new StringBuilder(128);
+                    Win32.GetClassNameW(window, name, name.Capacity);
+                    var title = new StringBuilder(128);
+                    Win32.GetWindowTextW(window, title, title.Capacity);
+                    Win32.GetWindowRect(window, out RECT rect);
+                    Console.WriteLine($"{window:X8}  {name,-40} {rect.Right - rect.Left,5}x{rect.Bottom - rect.Top,-5} at {rect.Left},{rect.Top}  \"{title}\"");
+                    return true;
+                }, 0);
+                continue;
+            }
             if (verb == "picker") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, 0, 0); continue; }
+            if (verb == "more") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.More, 0); continue; }
             if (verb == "psnap")
             {
                 // Picture of the sheet, taken before the next action runs (so the sequence is not split by process start-up).
@@ -68,7 +89,7 @@ internal static class Diagnostics
                 Win32.PostMessageW(sheetForWheel, WM.MOUSEWHEEL, 0, (nint)(ushort)delta << 16);
                 continue;
             }
-            if ("pmove,pdown,pup,prclick,pleave".Contains(verb))
+            if (verb is "pmove" or "pdown" or "pup" or "prclick" or "pleave")
             {
                 // The same mouse action, addressed to the sheet (which must be open).
                 nint sheet = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Picker");
@@ -83,11 +104,22 @@ internal static class Diagnostics
                 case "up": Win32.PostMessageW(hwnd, WM.LBUTTONUP, 0, lParam); break;
                 case "rclick": Win32.PostMessageW(hwnd, WM.RBUTTONUP, 0, lParam); break;
                 case "leave": Win32.PostMessageW(hwnd, WM.MOUSELEAVE, 0, 0); break;
+                case "esc": PostKey(hwnd, 0x1B); break;
+                // A key press for a menu the dock has up (decimal or 0x-hex virtual key code): 0x28 down, 0x0D enter, 0x1B escape.
+                case "key" when argument.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && int.TryParse(argument[2..], NumberStyles.HexNumber, null, out int hex):
+                    PostKey(hwnd, hex); break;
+                case "key" when int.TryParse(argument, out int key): PostKey(hwnd, key); break;
                 case "wait": Thread.Sleep(int.TryParse(argument, out int ms) ? Math.Clamp(ms, 0, 60000) : 0); break;
                 default: return Fail($"unknown action '{action}'.");
             }
         }
         return 0;
+    }
+
+    private static void PostKey(nint window, int virtualKey)
+    {
+        Win32.PostMessageW(window, WM.KEYDOWN, (nint)virtualKey, 0);
+        Win32.PostMessageW(window, WM.KEYUP, (nint)virtualKey, 0);
     }
 
     private static void PostMouse(nint window, string verb, int x, int y, nint lParam)

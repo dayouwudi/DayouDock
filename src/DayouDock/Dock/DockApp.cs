@@ -46,6 +46,7 @@ internal sealed class DockApp : IDisposable
         SizeSmall, SizeMedium, SizeLarge,
         MagOff, MagSmall, MagMedium, MagLarge,
         AutoStart, ItemOpen, ItemNew, ItemCloseWindow, ItemPin, ItemUnpin, ItemShowInFolder, AddFile,
+        MoreOpen, ItemToMore, ItemPinToMore,
     }
 
     private readonly AppConfig _config;
@@ -64,12 +65,15 @@ internal sealed class DockApp : IDisposable
     };
     private readonly Stopwatch _clock = new();
     private readonly List<DockItem> _pinned = new();
+    private readonly List<DockItem> _more = new();       // kept in the "more apps" sheet, not on the dock itself
     private readonly Dictionary<string, DockItem> _runningItems = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<DockItem> _iconQueue = new();
     private List<DockItem> _visible = new();
     private string _windowSignature = "";    // which items are running / minimized; repaint only when it changes
     private int _firstRunningIndex = -1;
     private int _nextOrder;
+    private DockItem? _moreEntry;            // the fixed icon at the end of the kept ones that opens the "more apps" sheet
+    private bool _dropOnMore;                // a drag is hovering that icon
 
     private DockMetrics _m = DockMetrics.Create(1f, 64, 1.6, false);
     private Geometry _g = new();
@@ -148,10 +152,13 @@ internal sealed class DockApp : IDisposable
             var info = ItemResolver.Resolve(pinned.Target, pinned.Name);
             if (info is null) continue;
             var item = new DockItem { Info = info, Pinned = pinned };
-            _pinned.Add(item);
-            PrepareSprites(item);
+            // An app kept in the sheet gets no icon on the dock, so there are no sprites to prepare for it.
+            if (pinned.Group == AppGroup.More) _more.Add(item);
+            else { _pinned.Add(item); PrepareSprites(item); }
         }
-        Log.Info($"startup: {tItems:F0} ms after the metrics, {Log.MsSinceStart() - tItems:F0} ms to resolve and prepare {_pinned.Count} pinned icons");
+        _moreEntry = CreateMoreEntry();
+        Log.Info($"startup: {tItems:F0} ms after the metrics, {Log.MsSinceStart() - tItems:F0} ms to resolve and prepare {_pinned.Count} pinned icons" +
+            (_more.Count > 0 ? $" and {_more.Count} kept in more apps" : ""));
         double tWallpaper = Log.MsSinceStart();
         EnsureWallpaper(Wallpaper.Query(_window.Handle));
         Log.Info($"startup: {Log.MsSinceStart():F0} ms after the wallpaper, {Log.MsSinceStart() - tWallpaper:F0} ms for it");
@@ -203,6 +210,8 @@ internal sealed class DockApp : IDisposable
     /// <summary>Sizes changed: refetch real icons (old sprites stay visible meanwhile), redraw placeholders.</summary>
     private void RebuildSprites(DockItem item)
     {
+        // The "more apps" icon is drawn here, not fetched from the shell.
+        if (item == _moreEntry) { item.Sprites.Build(MoreGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax); return; }
         if (item.HasRealIcon) QueueIcon(item);
         else item.Sprites.Build(Placeholder(item.Info.Name), _m.IconBase, _m.IconMax);
     }
@@ -259,11 +268,51 @@ internal sealed class DockApp : IDisposable
         return master;
     }
 
+    /// <summary>A squircle tile with a 3×3 grid of squares: the mark of "all the other apps". Drawn here, like the placeholders.</summary>
+    private static Bitmap MoreGlyph(int size)
+    {
+        var master = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        using var g = Imaging.CreateGraphics(master);
+        float side = size * 0.84f, o = (size - side) / 2f;
+        var tile = new RectangleF(o, o, side, side);
+        using var shape = Imaging.Squircle(tile);
+        using var brush = new LinearGradientBrush(tile, Color.FromArgb(255, 132, 156, 255), Color.FromArgb(255, 70, 104, 236), LinearGradientMode.Vertical);
+        g.FillPath(brush, shape);
+        // Nine squares in a 3×3 grid, a little rounded, like a miniature app screen.
+        const int n = 3;
+        float gap = side * 0.085f, cell = (side - (n + 1) * gap) / n;
+        using var dot = new SolidBrush(Color.White);
+        for (int row = 0; row < n; row++)
+            for (int column = 0; column < n; column++)
+            {
+                var square = new RectangleF(tile.X + gap + column * (cell + gap), tile.Y + gap + row * (cell + gap), cell, cell);
+                using var rounded = Imaging.RoundedRect(square, cell * 0.3f);
+                g.FillPath(dot, rounded);
+            }
+        return master;
+    }
+
+    /// <summary>The fixed icon that opens the "more apps" sheet. It is in no configuration: it cannot be removed.</summary>
+    private DockItem CreateMoreEntry()
+    {
+        var item = new DockItem
+        {
+            Info = new ItemInfo { Target = MoreTarget, Name = "更多应用", Key = MoreTarget, IconSource = "" },
+            HasRealIcon = true,
+        };
+        item.Sprites.Build(MoreGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax);
+        return item;
+    }
+
+    private const string MoreTarget = "dayoudock:more";
+
     /// <summary>Rebuilds the ordered item list, the window geometry and, if the plate moved, the glass.</summary>
     private void RefreshLayout()
     {
-        var visible = new List<DockItem>(_pinned.Count + _runningItems.Count);
+        var visible = new List<DockItem>(_pinned.Count + 1 + _runningItems.Count);
         visible.AddRange(_pinned);
+        // The "more apps" icon closes the kept icons; the running ones come after the separator.
+        if (_moreEntry is { } more) visible.Add(more);
         _firstRunningIndex = -1;
         if (_config.ShowRunningApps && _runningItems.Count > 0)
         {
@@ -530,7 +579,7 @@ internal sealed class DockApp : IDisposable
     private nint? OnMessage(uint msg, nint wParam, nint lParam)
     {
         if (msg == WM_APP.Frame) { OnFrame(); return 0; }
-        if (msg == WM_APP.ShowPicker) { ShowPicker(); return 0; }
+        if (msg == WM_APP.ShowPicker) { ShowPicker((SheetMode)wParam); return 0; }
         if (msg == WM_APP.LoadIcon) { LoadNextIcon(); return 0; }
         if (msg == WM_APP.SystemChange) { OnSystemChange(); return 0; }
         if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
@@ -706,6 +755,7 @@ internal sealed class DockApp : IDisposable
         RebuildMetrics();
         foreach (DockItem item in _pinned) RebuildSprites(item);
         foreach (DockItem item in _runningItems.Values) RebuildSprites(item);
+        if (_moreEntry is { } more) RebuildSprites(more);
         _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontLatin = null; _fontCjk = null;
         RefreshLayout();
         _pump.RequestFrame();
@@ -777,8 +827,10 @@ internal sealed class DockApp : IDisposable
     {
         _dragging = true;
         _dragRemove = false;
+        _dropOnMore = false;
         _dragIndex = _pressIndex;
-        if (_dragIndex < 0) { _dragging = false; return; }
+        // The "more apps" icon stays where it is: it is the thing others are dropped on, not a thing to drag.
+        if (_dragIndex < 0 || _visible[_dragIndex] == _moreEntry) { _dragging = false; return; }
         Log.Info($"drag start '{_visible[_dragIndex].Info.Name}'");
         _hoverIndex = -1;
         UpdateMagnification();
@@ -791,7 +843,8 @@ internal sealed class DockApp : IDisposable
         item.Center = item.CenterTarget = Math.Clamp(along, _g.MainStart + half, _g.MainStart + _g.PlateLength - 2 * _m.PlateSidePad - half);
         item.Scale = item.ScaleTarget = 1f;
 
-        int last = _firstRunningIndex >= 0 ? _firstRunningIndex - 1 : _visible.Count - 1;   // pinned icons never cross into the running section
+        // Kept icons never cross into the running section, nor past the fixed "more apps" icon.
+        int last = _pinned.Count - 1;
         bool moved = false;
         while (_dragIndex > 0 && item.Center < _visible[_dragIndex - 1].RestCenter)
         {
@@ -817,6 +870,12 @@ internal sealed class DockApp : IDisposable
             _ => p.Y > plate.Bottom ? p.Y - plate.Bottom : p.Y < plate.Top - _m.TooltipRoom ? plate.Top - _m.TooltipRoom - p.Y : 0,
         };
         _dragRemove = away > _m.IconBase * 0.8f;
+
+        // Held over the "more apps" icon: releasing there keeps the app in the sheet instead of on the dock.
+        bool onMore = away == 0 && _moreEntry is { } entry && ItemRect(entry, _clock.Elapsed.TotalSeconds).Contains(new PointF(p.X, p.Y));
+        if (onMore != _dropOnMore) Log.Info($"drag over the more-apps icon -> {onMore}");
+        _dropOnMore = onMore;
+        if (_moreEntry is { } target) target.Scale = target.ScaleTarget = onMore ? 1.18f : 1f;
         _pump.RequestFrame();
     }
 
@@ -825,15 +884,21 @@ internal sealed class DockApp : IDisposable
         _dragging = false;
         Win32.ReleaseCapture();
         DockItem item = _visible[_dragIndex];
-        Log.Info($"drag end '{item.Info.Name}', removed={_dragRemove}");
+        bool toMore = _dropOnMore;
+        _dropOnMore = false;
+        if (_moreEntry is { } entry) entry.Scale = entry.ScaleTarget = 1f;
+        Log.Info($"drag end '{item.Info.Name}', removed={_dragRemove}, to-more={toMore}");
         if (_dragRemove) { Unpin(item); return; }
+        if (toMore && item.Pinned is { } kept) { Move(kept, AppGroup.More); return; }
         SavePinnedOrder();
         AssignRestCenters();
         UpdateMagnification();
     }
 
+    /// <summary>Brings the app's newest window to the front, or starts the app when it has none.</summary>
     private void ActivateOrLaunch(DockItem item)
     {
+        if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
         if (!item.HasWindows) { Launch(item); return; }
         AppWindow? target = null;
         foreach (AppWindow w in item.Windows) if (target is null || w.LastActive > target.LastActive) target = w;
@@ -851,21 +916,11 @@ internal sealed class DockApp : IDisposable
         StartBounce(item, 1);
     }
 
+    /// <summary>Starts the app, with the dock's bounce. The "more apps" icon has nothing to start: it opens its sheet.</summary>
     private void Launch(DockItem item)
     {
-        var sei = new SHELLEXECUTEINFO
-        {
-            cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
-            fMask = Win32.SEE_MASK_NOASYNC,
-            hwnd = 0,
-            lpVerb = null,
-            lpFile = item.Info.Target,
-            lpParameters = item.Info.Arguments.Length > 0 ? item.Info.Arguments : null,
-            lpDirectory = item.Info.WorkingDirectory.Length > 0 ? item.Info.WorkingDirectory : null,
-            nShow = Win32.SW_SHOWNORMAL,
-        };
-        bool ok = Win32.ShellExecuteExW(ref sei);
-        if (!ok) Log.Warn($"launch failed for '{item.Info.Name}' ({item.Info.Target}): error {Marshal.GetLastWin32Error()}");
+        if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
+        bool ok = LaunchInfo(item.Info);
         StartBounce(item, ok ? 1 : 3);
         if (ok && !item.HasWindows)
         {
@@ -873,6 +928,25 @@ internal sealed class DockApp : IDisposable
             int index = _visible.IndexOf(item);
             if (index >= 0) Win32.SetTimer(_window.Handle, (nint)((int)TimerId.LaunchBase + index), LaunchTimeoutMs, 0);
         }
+    }
+
+    /// <summary>Hands a target to the shell, exactly as a click on its icon does. True when the shell accepted it.</summary>
+    private static bool LaunchInfo(ItemInfo info)
+    {
+        var sei = new SHELLEXECUTEINFO
+        {
+            cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
+            fMask = Win32.SEE_MASK_NOASYNC,
+            hwnd = 0,
+            lpVerb = null,
+            lpFile = info.Target,
+            lpParameters = info.Arguments.Length > 0 ? info.Arguments : null,
+            lpDirectory = info.WorkingDirectory.Length > 0 ? info.WorkingDirectory : null,
+            nShow = Win32.SW_SHOWNORMAL,
+        };
+        bool ok = Win32.ShellExecuteExW(ref sei);
+        if (!ok) Log.Warn($"launch failed for '{info.Name}' ({info.Target}): error {Marshal.GetLastWin32Error()}");
+        return ok;
     }
 
     private void StartBounce(DockItem item, int count)
@@ -1121,7 +1195,9 @@ internal sealed class DockApp : IDisposable
 
     private void SavePinnedOrder()
     {
-        var order = _visible.Where(i => i.Pinned is not null).Select(i => i.Pinned!).ToList();
+        // Only the icons on the dock can be dragged. The apps kept in the sheet keep the order they were added in.
+        var order = _visible.Where(i => i.Pinned is { Group: AppGroup.Dock }).Select(i => i.Pinned!).ToList();
+        order.AddRange(_config.Pinned.Where(p => p.Group == AppGroup.More));
         if (order.SequenceEqual(_config.Pinned)) return;
         _config.Pinned = order;
         _pinned.Clear();
@@ -1129,25 +1205,36 @@ internal sealed class DockApp : IDisposable
         _config.Save();
     }
 
+    /// <summary>Keeps a running app on the dock. An app that is kept in the sheet comes from there, instead of being kept twice.</summary>
     private void Pin(DockItem item)
     {
-        string target = item.Info.Target;
-        var pinned = new PinnedItem { Target = target, Name = item.Info.Name };
+        if (item.Pinned is { } entry) { Move(entry, AppGroup.Dock); return; }   // reached through the sheet's own menu
+        if (_more.FirstOrDefault(i => string.Equals(i.Info.Key, item.Key, StringComparison.OrdinalIgnoreCase))?.Pinned is { } moved)
+        {
+            Move(moved, AppGroup.Dock);
+            return;
+        }
+        var pinned = new PinnedItem { Target = item.Info.Target, Name = item.Info.Name, Group = AppGroup.Dock };
         item.Pinned = pinned;
         _config.Pinned.Add(pinned);
         _pinned.Add(item);
         _runningItems.Remove(item.Key);
         _config.Save();
+        SyncWindows();
         RefreshLayout();
         _pump.RequestFrame();
     }
 
+    /// <summary>Stops keeping an app. It stays among the running apps while it runs.</summary>
     private void Unpin(DockItem item)
     {
+        if (item == _moreEntry) return;   // the entry to the sheet is not an app, and it is not going anywhere
         if (item.Pinned is not null)
         {
             _config.Pinned.Remove(item.Pinned);
             _pinned.Remove(item);
+            _more.Remove(item);
+            item.Pinned = null;
             _config.Save();
         }
         _hoverIndex = -1;
@@ -1158,34 +1245,137 @@ internal sealed class DockApp : IDisposable
         _pump.RequestFrame();
     }
 
-    private void AddPicked(bool folders)
+    /// <summary>Keeps a running app in the "more apps" sheet. It still shows among the running apps until it is closed.</summary>
+    private void PinToMore(DockItem item)
     {
-        string? path = ItemResolver.PickItem(_window.Handle, folders);
-        if (path is not null) Pin(path, null);
+        if (item.Pinned is not null || KeptInMore(item.Key)) return;
+        var pinned = new PinnedItem { Target = item.Info.Target, Name = item.Info.Name, Group = AppGroup.More };
+        _config.Pinned.Add(pinned);
+        _more.Add(new DockItem { Info = item.Info, Pinned = pinned });
+        _config.Save();
     }
 
-    // ---------------------------------------------------------------- pinned items & the "add apps" sheet
-
-    /// <summary>Adds a target to the dock and saves the configuration. Nothing happens when it is already there or unknown.</summary>
-    internal void Pin(string target, string? name)
+    /// <summary>Moves a kept app between the dock and the "more apps" sheet.</summary>
+    private void Move(PinnedItem pinned, AppGroup group)
     {
-        if (_config.Pinned.Any(p => string.Equals(p.Target, target, StringComparison.OrdinalIgnoreCase))) return;
-        var pinned = new PinnedItem { Target = target, Name = name };
-        var info = ItemResolver.Resolve(target, name);
-        if (info is null) return;
-        var item = new DockItem { Info = info, Pinned = pinned };
-        _config.Pinned.Add(pinned);
-        _pinned.Add(item);
-        PrepareSprites(item);
+        if (pinned.Group == group) return;
+        pinned.Group = group;
+        RebuildKeptItems();
+        _hoverIndex = -1;
         _config.Save();
         SyncWindows();
         RefreshLayout();
         _pump.RequestFrame();
     }
 
-    internal bool IsPinned(string key, string target) =>
-        _pinned.Any(i => string.Equals(i.Info.Key, key, StringComparison.OrdinalIgnoreCase))
-        || _config.Pinned.Any(p => string.Equals(p.Target, target, StringComparison.OrdinalIgnoreCase));
+    /// <summary>Re-sorts the kept items in configuration order after one of them moved. The items themselves are kept, with their sprites.</summary>
+    private void RebuildKeptItems()
+    {
+        var byEntry = new Dictionary<PinnedItem, DockItem>();
+        foreach (DockItem item in _pinned.Concat(_more))
+        {
+            item.Windows.Clear();   // they are handed out again by the next SyncWindows
+            if (item.Pinned is { } entry) byEntry[entry] = item;
+        }
+        _pinned.Clear();
+        _more.Clear();
+        foreach (PinnedItem pinned in _config.Pinned)
+        {
+            if (!byEntry.TryGetValue(pinned, out DockItem? item))
+            {
+                var info = ItemResolver.Resolve(pinned.Target, pinned.Name);
+                if (info is null) continue;
+                item = new DockItem { Info = info, Pinned = pinned };
+            }
+            if (pinned.Group == AppGroup.More) _more.Add(item);
+            else { _pinned.Add(item); if (item.Sprites.IsEmpty) PrepareSprites(item); }
+        }
+    }
+
+    private bool KeptInMore(string key) => _more.Any(i => string.Equals(i.Info.Key, key, StringComparison.OrdinalIgnoreCase));
+
+    private void AddPicked(bool folders)
+    {
+        string? path = ItemResolver.PickItem(_window.Handle, folders);
+        if (path is not null) Pin(path, null, AppGroup.Dock);
+    }
+
+    // ---------------------------------------------------------------- kept apps & the sheets
+
+    /// <summary>
+    /// Keeps a target on the dock, or in the "more apps" sheet, and saves the configuration. An app that is kept in the
+    /// other place is moved. Nothing happens when it is already where it was put, or when the shell does not know it.
+    /// </summary>
+    internal void Pin(string target, string? name, AppGroup group)
+    {
+        var info = ItemResolver.Resolve(target, name);
+        if (info is null) return;
+
+        // One program can be listed more than once: as its app entry, as its program file, through a shortcut. To the
+        // user that is one app, so it is moved rather than kept twice. Two entries of the Apps folder are two apps,
+        // whatever program they both launch (remote apps all start through the same one).
+        static bool IsShellEntry(string t) => t.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) || t.StartsWith("ms-", StringComparison.OrdinalIgnoreCase);
+        PinnedItem? existing = _config.Pinned.FirstOrDefault(p => string.Equals(p.Target, target, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+            existing = _pinned.Concat(_more)
+                .Where(i => !(IsShellEntry(target) && IsShellEntry(i.Info.Target)))
+                .FirstOrDefault(i => string.Equals(i.Info.Key, info.Key, StringComparison.OrdinalIgnoreCase))?.Pinned;
+        if (existing is not null) { Move(existing, group); return; }
+
+        var pinned = new PinnedItem { Target = target, Name = name, Group = group };
+        var item = new DockItem { Info = info, Pinned = pinned };
+        _config.Pinned.Add(pinned);
+        if (group == AppGroup.More) _more.Add(item);
+        else { _pinned.Add(item); PrepareSprites(item); }
+        _config.Save();
+        SyncWindows();
+        RefreshLayout();
+        _pump.RequestFrame();
+    }
+
+    /// <summary>Where a target is kept, or null when it is nowhere.</summary>
+    internal AppGroup? GroupOf(string key, string target)
+    {
+        PinnedItem? entry = _config.Pinned.FirstOrDefault(p => string.Equals(p.Target, target, StringComparison.OrdinalIgnoreCase));
+        if (entry is not null) return entry.Group;
+        if (key.Length == 0) return null;
+        if (_pinned.Any(i => string.Equals(i.Info.Key, key, StringComparison.OrdinalIgnoreCase))) return AppGroup.Dock;
+        return KeptInMore(key) ? AppGroup.More : null;
+    }
+
+    /// <summary>What the "more apps" sheet lists, in the order the apps were added.</summary>
+    internal List<InstalledApp> MoreApps() => _more.Select(i => new InstalledApp(i.Info.Name, i.Info.Target)).ToList();
+
+    /// <summary>What the dock already knows about a kept target, so that the sheet need not ask the shell again.</summary>
+    internal ItemInfo? InfoFor(string target) =>
+        _pinned.Concat(_more).FirstOrDefault(i => string.Equals(i.Info.Target, target, StringComparison.OrdinalIgnoreCase))?.Info;
+
+    internal bool IsRunning(string key) => key.Length > 0 && _runningItems.ContainsKey(key);
+
+    /// <summary>
+    /// Opens an app kept in the "more apps" sheet: it is switched to when it is running (its icon among the running
+    /// apps bounces, as after a click there), and started otherwise.
+    /// </summary>
+    internal void OpenFromMore(string target)
+    {
+        DockItem? kept = _more.FirstOrDefault(i => string.Equals(i.Info.Target, target, StringComparison.OrdinalIgnoreCase));
+        ItemInfo? info = kept?.Info ?? ItemResolver.Resolve(target, null);
+        if (info is null) return;
+        if (_runningItems.TryGetValue(info.Key, out DockItem? running) && running.HasWindows) { ActivateOrLaunch(running); return; }
+        LaunchInfo(info);
+    }
+
+    /// <summary>The menu of one app of the "more apps" sheet: put it on the dock, or stop keeping it.</summary>
+    internal void ShowMoreItemMenu(nint owner, string target)
+    {
+        DockItem? item = _more.FirstOrDefault(i => string.Equals(i.Info.Target, target, StringComparison.OrdinalIgnoreCase));
+        if (item is null) return;
+        using var menu = new MenuBuilder();
+        menu.Item(Cmd.ItemPin, "放到程序坞");
+        menu.Item(Cmd.ItemUnpin, "从更多应用移除");
+        if (File.Exists(item.Info.Target)) menu.Item(Cmd.ItemShowInFolder, "打开文件所在的位置");
+        RunCommand(menu.ShowAtCursor(owner), item);
+    }
 
     internal bool DarkTheme => _style.Dark;
 
@@ -1224,17 +1414,17 @@ internal sealed class DockApp : IDisposable
     /// <summary>Hands back what something transient allocated (the app sheet, for one) a few seconds after it is done.</summary>
     internal void TrimSoon() => Win32.SetTimer(_window.Handle, (nint)TimerId.Trim, 3000, 0);
 
-    private void ShowPicker()
+    private void ShowPicker(SheetMode mode = SheetMode.Add)
     {
         _picker ??= new AppPicker(this);
-        _picker.Show();
+        _picker.Show(mode);
     }
 
-    /// <summary>Development aid: fills the sheet without showing it on screen and saves what it looks like.</summary>
-    internal void PreviewPicker(string prefix, int scrollRows)
+    /// <summary>Development aid: fills a sheet without showing it on screen and saves what it looks like.</summary>
+    internal void PreviewPicker(string prefix, int scrollRows, SheetMode mode = SheetMode.Add)
     {
         _picker ??= new AppPicker(this);
-        _picker.Preview(prefix, scrollRows);
+        _picker.Preview(prefix, scrollRows, mode);
     }
 
     private void ShowItemMenu(Point client)
@@ -1243,11 +1433,28 @@ internal sealed class DockApp : IDisposable
         if (index < 0) { ShowTrayMenuAtCursor(); return; }
         DockItem item = _visible[index];
         using var menu = new MenuBuilder();
+        if (item == _moreEntry)
+        {
+            menu.Item(Cmd.MoreOpen, "打开更多应用");
+            menu.Separator();
+            AppendSettings(menu);
+            RunCommand(menu.ShowAtCursor(_window.Handle), item);
+            return;
+        }
         menu.Item(Cmd.ItemOpen, item.HasWindows ? "切换到" : "打开");
         menu.Item(Cmd.ItemNew, "打开新窗口");
         if (item.HasWindows) menu.Item(Cmd.ItemCloseWindow, "关闭窗口");
         menu.Separator();
-        menu.Item(item.Pinned is not null ? Cmd.ItemUnpin : Cmd.ItemPin, item.Pinned is not null ? "从程序坞移除" : "保留在程序坞");
+        if (item.Pinned is not null)
+        {
+            menu.Item(Cmd.ItemUnpin, "从程序坞移除");
+            menu.Item(Cmd.ItemToMore, "移到“更多应用”");
+        }
+        else
+        {
+            menu.Item(Cmd.ItemPin, KeptInMore(item.Key) ? "从“更多应用”移到程序坞" : "保留在程序坞");
+            menu.Item(Cmd.ItemPinToMore, "放到“更多应用”");
+        }
         if (File.Exists(item.Info.Target)) menu.Item(Cmd.ItemShowInFolder, "打开文件所在的位置");
         menu.Separator();
         AppendSettings(menu);
@@ -1345,7 +1552,11 @@ internal sealed class DockApp : IDisposable
                 foreach (AppWindow w in item.Windows) Win32.PostMessageW(w.Hwnd, WM_CLOSE, 0, 0);
                 break;
             case Cmd.ItemPin when item is not null && item.Pinned is null: Pin(item); break;
+            case Cmd.ItemPin when item is { Pinned: not null }: Pin(item); break;   // an app of the sheet, through the menu there
             case Cmd.ItemUnpin when item is not null: Unpin(item); break;
+            case Cmd.ItemToMore when item is { Pinned: not null } && item != _moreEntry: Move(item.Pinned, AppGroup.More); break;
+            case Cmd.ItemPinToMore when item is not null && item.Pinned is null: PinToMore(item); break;
+            case Cmd.MoreOpen when item == _moreEntry: ShowPicker(SheetMode.More); break;
             case Cmd.ItemShowInFolder when item is not null:
                 var sei = new SHELLEXECUTEINFO
                 {
@@ -1374,6 +1585,7 @@ internal sealed class DockApp : IDisposable
         RebuildMetrics();
         foreach (DockItem item in _pinned) RebuildSprites(item);
         foreach (DockItem item in _runningItems.Values) RebuildSprites(item);
+        if (_moreEntry is { } more) RebuildSprites(more);
         RefreshLayout();
         _pump.RequestFrame();
     }
@@ -1440,6 +1652,8 @@ internal sealed class DockApp : IDisposable
     {
         Exit();
         foreach (DockItem item in _pinned) item.Dispose();
+        foreach (DockItem item in _more) item.Dispose();
+        _moreEntry?.Dispose();
         foreach (DockItem item in _runningItems.Values) item.Dispose();
         _glass?.Dispose();
         _wallpaperBlur?.Dispose();
