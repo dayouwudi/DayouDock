@@ -12,7 +12,7 @@ internal sealed record InstalledApp(string Name, string Target);
 
 /// <summary>
 /// Lists installed apps the way the Start menu does: desktop programs, Store apps and company-published "virtual"
-/// applications, straight from the shell's Apps folder.
+/// applications, straight from the shell's Apps folder, in the order of <see cref="AppOrder"/>.
 /// </summary>
 internal static class InstalledApps
 {
@@ -62,7 +62,67 @@ internal static class InstalledApps
             if (folder is not null) Marshal.ReleaseComObject(folder);
             if (folderPidl != 0) Win32.CoTaskMemFree(folderPidl);
         }
-        apps.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase));
+        apps.Sort(AppOrder.Compare);
         return apps;
+    }
+}
+
+/// <summary>
+/// The order of the app list, as the Start menu has it: by letter — its own for a name that begins with a Latin
+/// letter, the first letter of its pronunciation for one that begins with Chinese — and then as Windows compares
+/// names in Chinese, by pronunciation. (The dock itself carries no sorting tables: Windows' own are asked.)
+/// </summary>
+internal static class AppOrder
+{
+    private const string Locale = "zh-CN";
+    private const string Letters = "ABCDEFGHJKLMNOPQRSTWXYZ";   // the letters of Firsts: no Chinese syllable begins with i, u or v
+    // The first syllable of each of those letters, in Windows' order of Chinese: a ba ca da e fa ga ha ji ka la ma na o pa qi ran sa ta wa xi ya za.
+    private static readonly char[] Firsts = ['啊', '八', '擦', '大', '鹅', '发', '嘎', '哈', '基', '咖', '拉', '马', '拿', '哦', '怕', '七', '燃', '撒', '他', '挖', '西', '压', '杂'];
+    private static readonly Dictionary<char, int> RankOf = new();   // the rank of a Chinese character's letter, as far as asked
+    private static readonly object Gate = new();
+
+    public static int Compare(InstalledApp a, InstalledApp b)
+    {
+        int groups = Rank(Letter(a.Name)) - Rank(Letter(b.Name));
+        return groups != 0 ? groups : Windows(a.Name, b.Name);
+    }
+
+    /// <summary>The letter a name is listed under; '#' for anything that begins with neither kind of letter.</summary>
+    public static char Letter(string name)
+    {
+        if (name.Length == 0) return '#';
+        char c = name[0];
+        if (c is >= 'A' and <= 'Z') return c;
+        if (c is >= 'a' and <= 'z') return (char)(c - 'a' + 'A');
+        int rank = Han(c) ? LetterRank(c) : -1;
+        return rank >= 0 ? Letters[rank] : '#';
+    }
+
+    private static bool Han(char c) => c is >= (char)0x3400 and <= (char)0x9FFF or >= (char)0xF900 and <= (char)0xFAFF;
+
+    private static int Rank(char letter) => letter == '#' ? 'Z' - 'A' + 1 : letter - 'A';   // what begins with no letter goes last
+
+    /// <summary>Which letter's syllables a Chinese character is among: the last of the first syllables it does not come before.</summary>
+    private static int LetterRank(char c)
+    {
+        lock (Gate)
+        {
+            if (RankOf.TryGetValue(c, out int rank)) return rank;
+            rank = -1;
+            for (int i = 0; i < Firsts.Length; i++)
+            {
+                if (Windows(c.ToString(), Firsts[i].ToString()) < 0) break;
+                rank = i;
+            }
+            RankOf[c] = rank;
+            return rank;
+        }
+    }
+
+    /// <summary>Windows' own comparing for Chinese: negative, zero or positive (what compares equal goes by code).</summary>
+    private static int Windows(string a, string b)
+    {
+        int result = Win32.CompareStringEx(Locale, 1, a, a.Length, b, b.Length, 0, 0, 0);
+        return result == 0 ? string.CompareOrdinal(a, b) : result - 2;
     }
 }

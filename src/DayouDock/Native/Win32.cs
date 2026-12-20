@@ -144,7 +144,7 @@ internal static class WM
     public const uint CREATE = 0x0001, DESTROY = 0x0002, QUERYENDSESSION = 0x0011, CLOSE = 0x0010, ERASEBKGND = 0x0014,
         SHOWWINDOW = 0x0018, SETTINGCHANGE = 0x001A, ACTIVATEAPP = 0x001C, ENDSESSION = 0x0016, GETMINMAXINFO = 0x0024,
         TIMEZONECHANGE = 0x001D, TIMECHANGE = 0x001E,
-        SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047, ACTIVATE = 0x0006, SETFOCUS = 0x0007,
+        SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047, ACTIVATE = 0x0006, SETFOCUS = 0x0007, KILLFOCUS = 0x0008,
         CONTEXTMENU = 0x007B, DISPLAYCHANGE = 0x007E, NCCREATE = 0x0081, NCACTIVATE = 0x0086, NCHITTEST = 0x0084,
         TIMER = 0x0113, COMMAND = 0x0111, SYSCOMMAND = 0x0112, MOUSEMOVE = 0x0200, LBUTTONDOWN = 0x0201, LBUTTONUP = 0x0202,
         KEYDOWN = 0x0100, KEYUP = 0x0101, CHAR = 0x0102, PAINT = 0x000F, SIZE = 0x0005,
@@ -178,6 +178,8 @@ internal static class WM_APP
     public const uint TodoEdit = 0x8011;        // open the box a to-do is typed in (development aid)
     public const uint TodoType = 0x8012;        // type a to-do into that box and press Enter (development aid)
     public const uint CardHome = 0x8013;        // a card back to the top right of the screen: 0 the clock, 1 the to-do list, 2 the calendar (development aid)
+    public const uint PickerSearch = 0x8014;   // what the app sheet is to look for, as if typed in its search field (development aid)
+    public const uint PickerLetter = 0x8015;   // a letter of the app sheet's index to jump to (development aid)
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>

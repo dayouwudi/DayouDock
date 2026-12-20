@@ -876,6 +876,9 @@ internal sealed class DockApp : IDisposable
     {
         if (msg == WM_APP.Frame) { OnFrame(); return 0; }
         if (msg == WM_APP.ShowPicker) { ShowPicker((SheetMode)wParam); return 0; }
+        // Development aid: the app sheet's search field says this; the sheet goes to this letter of its index.
+        if (msg == WM_APP.PickerSearch) { Log.Info(_picker?.TypeSearch(_searchToType) ?? "there is no app sheet"); return 0; }
+        if (msg == WM_APP.PickerLetter) { Log.Info(_picker?.JumpToLetter(_letterToJump) ?? "there is no app sheet"); return 0; }
         if (msg == WM_APP.LoadIcon) { LoadNextIcon(); return 0; }
         if (msg == WM_APP.SystemChange) { OnSystemChange(); return 0; }
         if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
@@ -929,6 +932,20 @@ internal sealed class DockApp : IDisposable
                     _todoToType = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
                     Win32.PostMessageW(_window.Handle, WM_APP.TodoType, 0, 0);
                 }
+                else if ((Marshal.ReadIntPtr(lParam) == 5 || Marshal.ReadIntPtr(lParam) == 6) && Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size) != 0)
+                {
+                    // Development aid: what the app sheet's search field says ("ptype:sap"), or a letter of its index to go to ("pletter:Q").
+                    if (Marshal.ReadIntPtr(lParam) == 5)
+                    {
+                        _searchToType = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
+                        Win32.PostMessageW(_window.Handle, WM_APP.PickerSearch, 0, 0);
+                    }
+                    else
+                    {
+                        _letterToJump = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
+                        Win32.PostMessageW(_window.Handle, WM_APP.PickerLetter, 0, 0);
+                    }
+                }
                 return 1;
             case WM.SETTINGCHANGE: QueueSystemChange(SystemChange.Settings); return 0;
             case WM.DISPLAYCHANGE:
@@ -950,6 +967,8 @@ internal sealed class DockApp : IDisposable
     private string _zoneToToggle = "";   // the time zone a development aid asked to add or remove (see WM_COPYDATA)
     private string _todoToType = "";     // what a development aid asked to type into the box a to-do is typed in
     private Guid? _todoMenuItem;         // the to-do item the menu that is up is about
+    private string _searchToType = "";   // what a development aid asked the app sheet to look for (see WM_COPYDATA)
+    private string _letterToJump = "";   // the letter of the app sheet's index it asked to go to
 
     private void QueueSystemChange(SystemChange change)
     {
@@ -2099,10 +2118,10 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>Development aid: fills a sheet without showing it on screen and saves what it looks like.</summary>
-    internal void PreviewPicker(string prefix, int scrollRows, SheetMode mode = SheetMode.Add)
+    internal void PreviewPicker(string prefix, int scrollRows, SheetMode mode = SheetMode.Add, string find = "")
     {
         _picker ??= new AppPicker(this);
-        _picker.Preview(prefix, scrollRows, mode);
+        _picker.Preview(prefix, scrollRows, mode, find);
     }
 
     private void ShowItemMenu(Point client)

@@ -154,9 +154,11 @@ internal static class Program
                 if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value, extra, carried, hovered);
                 else
                 {
+                    // "find=sap": what the adding sheet's search field says in the picture.
+                    string find = args.Skip(2).Where(a => a.StartsWith("find=", StringComparison.Ordinal)).Select(a => a["find=".Length..]).FirstOrDefault() ?? "";
                     if (extra > 0) preview.AddExampleRunningApps(extra);
                     preview.PreviewPicker(args[1], Math.Max(0, value),
-                        args[0] == "--more-preview" ? SheetMode.More : args[0] == "--running-preview" ? SheetMode.Running : SheetMode.Add);
+                        args[0] == "--more-preview" ? SheetMode.More : args[0] == "--running-preview" ? SheetMode.Running : SheetMode.Add, find);
                 }
             }
             return 0;

@@ -48,6 +48,7 @@ internal static class Diagnostics
     /// The mouse actions go to the calendar card when their verb starts with "k" (kmove, kclick, kleave).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
+    /// ptype:sap (what the adding sheet's search field says)  pletter:Q (a letter of its index to go to).
     /// Coordinates are window pixels unless said otherwise.
     /// </summary>
     public static int Poke(string[] actions)
@@ -113,6 +114,18 @@ internal static class Diagnostics
                 try
                 {
                     var data = new COPYDATASTRUCT { dwData = 3, cbData = (argument.Length + 1) * 2, lpData = text };
+                    Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
+                }
+                finally { Marshal.FreeHGlobal(text); }
+                continue;
+            }
+            if (verb is "ptype" or "pletter")
+            {
+                // What the adding sheet is to look for in its search field ("ptype:sap"), or a letter of its index to go to ("pletter:Q").
+                nint text = Marshal.StringToHGlobalUni(argument);
+                try
+                {
+                    var data = new COPYDATASTRUCT { dwData = verb == "ptype" ? 5 : 6, cbData = (argument.Length + 1) * 2, lpData = text };
                     Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
                 }
                 finally { Marshal.FreeHGlobal(text); }

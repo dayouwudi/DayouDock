@@ -4,6 +4,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using DayouDock.Config;
 using DayouDock.Items;
 using DayouDock.Native;
@@ -26,15 +27,18 @@ internal sealed record FoldedApp(InstalledApp App, ItemInfo Info, Bitmap Picture
 /// while something moves. In the adding mode it lists every installed app in the order of the Start menu: a click keeps
 /// the app on the dock, a right-click keeps it in the "more apps" sheet. In the second mode it lists those very apps,
 /// and a click opens one. In the third it lists the running apps the dock had no room for, and a click switches to one.
-/// The shell takes a moment to say what an app is and to draw its icon, so a thread of its own reads the
-/// entries—those in view first—and hands them over a few at a time; the sheet itself never waits for it.
+/// The adding sheet has a search field in its header (<see cref="SearchBox"/>) and, on the right, the letters the list
+/// goes by to jump to one of them. The shell takes a moment to say what an app is and to draw its icon, so a thread of
+/// its own reads the entries—those in view first—and hands them over a few at a time; the sheet itself never waits for it.
 /// Closed, it keeps what it learned about the apps (what they are, no pictures).
 /// </summary>
 internal sealed class AppPicker : IDisposable
 {
     // Geometry, in DIPs unless noted.
-    private const float SheetW = 880f, Margin = 44f, SidePad = 24f, HeaderH = 62f;
+    private const float SheetW = 880f, WideSheetW = 1404f, Margin = 44f, SidePad = 24f, HeaderH = 62f;
     private const float TileW = 94f, TileH = 96f, TileGapX = 8f, TileGapY = 12f, IconSize = 50f, LabelH = 20f, Radius = 26f;
+    private const float IndexW = 22f;                      // the strip of letters at the right of the adding sheet
+    private const float SearchX = 100f, SearchW = 300f, SearchH = 32f, SearchRadius = 10f;   // the search field, from the sheet's left edge
     private const float FadeTau = 0.05f, ScrollTau = 0.07f, PopSeconds = 0.34f, DockGap = 14f;
     private const int CloseGraceMs = 450, CatalogLifetimeMs = 5 * 60 * 1000, BatchEntries = 8, BatchMs = 60, DragThreshold = 6;
     // A tile is small, and the shell answers far faster for a 96-px icon than for the 256-px one the dock wants.
@@ -86,6 +90,9 @@ internal sealed class AppPicker : IDisposable
     // between openings; _gate makes the hand-overs safe.
     private readonly object _gate = new();
     private readonly Dictionary<string, Entry> _known = new(StringComparer.OrdinalIgnoreCase);   // by target
+    private List<InstalledApp> _listed = new();  // what the sheet lists before anything is looked for (under _gate)
+    private List<InstalledApp>? _matching;       // what is left of that by what is looked for; null when nothing is (under _gate)
+    private List<(char Letter, int First)> _index = new();   // the letters the list goes by, each with its first tile
     private List<InstalledApp>? _catalog;      // installed apps from the last reading; read again when it grows old
     private List<InstalledApp> _kept = new();  // what the "more apps" and the running sheets list; asked for at every opening
     private List<FoldedApp> _folded = new();   // the running sheet's apps with the pictures the dock made of their icons
@@ -99,21 +106,24 @@ internal sealed class AppPicker : IDisposable
 
     private Bitmap? _sheet;                    // the frosted sheet with its shadow, rebuilt on every opening
     private RectangleF _sheetRect;             // inside the window, in pixels
-    private Font? _titleFont, _hintFont, _noteFont, _labelLatin, _labelCjk, _tipLatin, _tipCjk;
+    private Font? _titleFont, _hintFont, _noteFont, _labelLatin, _labelCjk, _tipLatin, _tipCjk, _searchFont, _letterFont;
 
     // Layout, in pixels.
-    private float _dpi = 1f, _margin, _gridLeft, _gridTop, _gridW, _viewportH, _tileW, _tileH, _pitchX, _pitchY, _iconSize;
+    private float _dpi = 1f, _margin, _gridLeft, _gridTop, _gridW, _viewportH, _tileW, _tileH, _pitchX, _pitchY, _iconSize, _letterStep;
     private int _columns;
-    private RectangleF _viewport, _closeButton;
+    private RectangleF _viewport, _closeButton, _searchRect, _indexRect;
     private float MaxScroll => MathF.Max(0, Rows * _pitchY - (_pitchY - _tileH) - _viewportH);
     private int Rows => (_tiles.Count + _columns - 1) / Math.Max(1, _columns);
 
     // State.
-    private bool _open, _closing, _menuOpen;
+    private bool _open, _closing, _menuOpen, _searchShown;   // _searchShown: the search field's window is up (it waits for the fade-in)
     private float _fade, _scroll, _scrollTarget;
     private double _lastFrame = -1;
     private int _hover;                        // tile under the pointer; CloseButton when it is the ✕
     private const int CloseButtonHover = -2;
+    private int _hoverLetter = -1;             // letter of the index under the pointer
+    private string _query = "";                // what the search field says
+    private readonly SearchBox _search = new();
     private int _popIndex = -1;
     private double _popStart;
     private bool _dragging, _dragMoved;
@@ -126,6 +136,14 @@ internal sealed class AppPicker : IDisposable
         _dock = dock;
         _window = new LayeredWindow(0, 0, 64, 64, "DayouDock.Picker") { MessageHandler = OnMessage };
         _pump = new FramePump(_window.Handle);
+        // The search field lies over the sheet as a window of its own: what goes on over it goes for the sheet too.
+        _search.Changed += () => Search(_search.Text.Trim());
+        _search.Enter += TakeFirst;
+        _search.Escape += () => Close();
+        _search.PointerOver += PointerOnSearch;
+        _search.PointerLeft += OnMouseLeave;
+        _search.FocusLeft += OnMouseLeave;
+        _search.Wheel += TurnWheel;
     }
 
     // ---------------------------------------------------------------- lifetime
@@ -141,9 +159,15 @@ internal sealed class AppPicker : IDisposable
         _open = true;
         _closing = false;
         _hover = -1;
+        _hoverLetter = -1;
         _popIndex = -1;
         _scroll = _scrollTarget = 0;
         _fade = 0;
+        _searchShown = false;   // the field's window comes once the sheet has faded in
+        // Nothing is looked for at the opening of the sheet.
+        _query = "";
+        lock (_gate) _matching = null;
+        if (_search.Text.Length > 0) _search.Text = "";
         _clock.Restart();
         _lastFrame = -1;
 
@@ -234,6 +258,8 @@ internal sealed class AppPicker : IDisposable
         Win32.KillTimer(_window.Handle, (nint)TimerId.Close);
         if (_dragging) { _dragging = false; Win32.ReleaseCapture(); }
         _hover = -1;
+        _hoverLetter = -1;
+        _search.Hide();   // at once: a field without its sheet under it would hang in the air through the fade
         _pump.RequestFrame();
     }
 
@@ -251,6 +277,7 @@ internal sealed class AppPicker : IDisposable
         _dock.TrimSoon();
         _sheet?.Dispose();
         _sheet = null;
+        _searchShown = false;
         // Hidden, the window does not need a screen-sized pixel buffer: give it back until the next opening.
         _window.SetBounds(0, 0, 64, 64);
     }
@@ -265,6 +292,7 @@ internal sealed class AppPicker : IDisposable
         // which does not tolerate being unloaded under a thread that is still in it.
         _reader?.Join(2000);
         _pump.Dispose();
+        _search.Dispose();
         _window.Dispose();
         _tiles.Clear();
         DropFolded();
@@ -275,7 +303,7 @@ internal sealed class AppPicker : IDisposable
         }
         _sheet?.Dispose();
         _titleFont?.Dispose(); _hintFont?.Dispose(); _noteFont?.Dispose();
-        _labelLatin?.Dispose(); _labelCjk?.Dispose(); _tipLatin?.Dispose(); _tipCjk?.Dispose();
+        _labelLatin?.Dispose(); _labelCjk?.Dispose(); _tipLatin?.Dispose(); _tipCjk?.Dispose(); _searchFont?.Dispose(); _letterFont?.Dispose();
     }
 
     // ---------------------------------------------------------------- app list and its reader
@@ -295,14 +323,23 @@ internal sealed class AppPicker : IDisposable
     /// <summary>What the sheet lists right now: every installed app, or what the dock keeps for it.</summary>
     private List<InstalledApp>? ListingNoLock => _mode == SheetMode.Add ? _catalog : _kept;
 
-    /// <summary>The entry to read next: the first unread one, counting from the tile in view. Null when there is none.</summary>
+    /// <summary>
+    /// The entry to read next: the first unread one, counting from the tile in view — among the apps that match what is
+    /// looked for before any other. Null when there is none.
+    /// </summary>
     private InstalledApp? NextToReadNoLock(int count)
     {
         if (!_iconsWanted || ListingNoLock is not { Count: > 0 } catalog) return null;
-        count = Math.Min(count, catalog.Count);
+        InstalledApp? next = _matching is { Count: > 0 } found ? FirstUnread(found, count) : null;
+        return next ?? FirstUnread(catalog, catalog.Count);
+    }
+
+    private InstalledApp? FirstUnread(List<InstalledApp> apps, int count)
+    {
+        count = Math.Min(count, apps.Count);
         for (int offset = 0; offset < count; offset++)
         {
-            InstalledApp app = catalog[(_focus + offset) % catalog.Count];
+            InstalledApp app = apps[(_focus + offset) % apps.Count];
             if (!_known.TryGetValue(app.Target, out Entry? entry) || entry.Unread) return app;
         }
         return null;
@@ -460,7 +497,7 @@ internal sealed class AppPicker : IDisposable
         if (!_closing) Render();
     }
 
-    /// <summary>Builds the tiles for <paramref name="apps"/>; what was learned about an entry before is kept.</summary>
+    /// <summary>Builds the tiles for <paramref name="apps"/> — those that match what is looked for, should anything be — and the letters they go by; what was learned about an entry before is kept.</summary>
     private void Fill(List<InstalledApp> apps, bool freshList)
     {
         var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -471,8 +508,13 @@ internal sealed class AppPicker : IDisposable
             if (freshList)
                 foreach (var pair in _known.ToArray())
                     if (!present.Contains(pair.Key) || pair.Value.Failed || pair.Value.NoIcon) { pair.Value.Icon?.Dispose(); _known.Remove(pair.Key); }
-            var tiles = new List<Tile>(apps.Count);
-            foreach (InstalledApp app in apps)
+            _listed = apps;
+            List<InstalledApp> shown = apps;
+            if (_mode == SheetMode.Add && _query.Length > 0)
+                shown = _matching = apps.Where(app => Matches(app.Name, _query)).ToList();
+            else _matching = null;
+            var tiles = new List<Tile>(shown.Count);
+            foreach (InstalledApp app in shown)
             {
                 Entry entry;
                 if (_mode == SheetMode.Running)
@@ -493,9 +535,93 @@ internal sealed class AppPicker : IDisposable
             }
             _tiles.Clear();
             _tiles.AddRange(tiles);
+            // The letters the list goes by, each from its first tile (the list is in the order of the Start menu).
+            _index.Clear();
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                char letter = AppOrder.Letter(tiles[i].App.Name);
+                if (_index.Count == 0 || _index[^1].Letter != letter) _index.Add((letter, i));
+            }
+            _letterStep = _index.Count > 0 ? MathF.Min(20 * _dpi, _viewportH / _index.Count) : 0;
         }
         _scrollTarget = Math.Clamp(_scrollTarget, 0, MaxScroll);
         _screen = _columns * ((int)(_viewportH / _pitchY) + 1);
+    }
+
+    /// <summary>
+    /// Whether an app's name has what is looked for: each word of it from the start of a word of the name, the name's
+    /// own spacing not minding ("sap gui" finds "SAP GUI Configuration", "sapgui" too) and case never.
+    /// </summary>
+    private static bool Matches(string name, string query)
+    {
+        const string edge = @"^|[\s(\[\-_.]";   // the start of the name, or a separator in it
+        string words = string.Join(@"[\s(\[\-_.]*", query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Regex.Escape));
+        return words.Length > 0 && Regex.IsMatch(name, @"(?i)(?:" + edge + @")(?:" + words + @")");
+    }
+
+    /// <summary>What the search field says: the list is cut down to the apps it is found in, from the top again.</summary>
+    private void Search(string text)
+    {
+        if (!_open || _closing || _mode != SheetMode.Add || text == _query) return;
+        _query = text;
+        _hover = _hoverLetter = -1;
+        _scroll = _scrollTarget = 0;
+        lock (_gate)
+        {
+            Fill(_listed, freshList: false);
+            StartReaderNoLock();   // what came into view by this may not have been read yet
+        }
+        if (_popIndex >= 0) _popIndex = -1;
+        Render();
+        _pump.RequestFrame();
+        int of = _listed.Count;
+        Log.Info(text.Length > 0 ? $"app sheet: looking for '{text}': {_tiles.Count} of {of}" : $"app sheet: nothing is looked for any more, {of} listed");
+    }
+
+    /// <summary>Enter in the search field: the first app found that is not kept yet is put on the dock, as a click on it would.</summary>
+    private void TakeFirst()
+    {
+        if (!_open || _closing || _mode != SheetMode.Add) return;
+        int first = -1;
+        for (int i = 0; i < _tiles.Count && i < 16; i++)
+            if (_tiles[i].Where is null) { first = i; break; }
+        if (first < 0) return;
+        Tile tile = _tiles[first];
+        if (tile.Read.Unread && !ReadNow(tile)) return;
+        if (tile.Failed || tile.Info is null || tile.Where == AppGroup.Dock) return;
+        _dock.Pin(tile.App.Target, tile.App.Name, AppGroup.Dock);
+        Log.Info($"app sheet: pinned '{tile.App.Name}'");
+        Mark(tile);
+        Pop(first);
+    }
+
+    /// <summary>A letter of the index: the list goes to where its apps begin.</summary>
+    private void Jump(int letter)
+    {
+        if (letter < 0 || letter >= _index.Count) return;
+        _scrollTarget = Math.Clamp(_index[letter].First / _columns * _pitchY, 0, MaxScroll);
+        TrackFocus();
+        _pump.RequestFrame();
+        Log.Info($"app sheet: to the letter '{_index[letter].Letter}'");
+    }
+
+    /// <summary>Development aid: what the search field is to say, as if typed in (<c>--poke ptype:sap</c>).</summary>
+    public string TypeSearch(string text)
+    {
+        if (!_open || _closing) return "the sheet is not up";
+        if (_search.Text != text) _search.Text = text;   // said to the field; the field tells the sheet
+        return $"app sheet: looking for '{_query}': {_tiles.Count} of {_listed.Count} listed";
+    }
+
+    /// <summary>Development aid: a letter of the index to go to (<c>--poke pletter:Q</c>).</summary>
+    public string JumpToLetter(string letter)
+    {
+        if (!_open || _closing) return "the sheet is not up";
+        letter = letter.Trim().ToUpperInvariant();
+        int at = _index.FindIndex(entry => entry.Letter.ToString() == letter);
+        if (at < 0) return $"app sheet: no apps under '{letter}' (the index has {string.Join("", _index.Select(entry => entry.Letter == '#' ? "#" : entry.Letter.ToString()))})";
+        Jump(at);
+        return $"app sheet: to the letter '{letter}', from tile {_index[at].First} ('{_tiles[_index[at].First].App.Name}'), scroll target {_scrollTarget:F0} of {MaxScroll:F0}";
     }
 
     /// <summary>Shows an entry that has been read.</summary>
@@ -528,12 +654,15 @@ internal sealed class AppPicker : IDisposable
 
     /// <summary>
     /// Sizes the sheet for the monitor and the dock: as wide as the screen allows, with as many rows as fit above the
-    /// dock. A sheet that lists <paramref name="count"/> apps only takes the rows they fill.
+    /// dock. A sheet that lists <paramref name="count"/> apps only takes the rows they fill. The adding sheet (count
+    /// below zero) is wider than the others — it has the whole Start menu to show — and keeps room on its right for
+    /// the letters the list goes by.
     /// </summary>
     private void Place(int count = -1)
     {
         Rectangle work = _dock.WorkArea, dock = _dock.DockBounds;
         bool vertical = dock.Height > work.Height / 2;   // dock on the left or right edge: full height is free
+        bool adding = count < 0;
         _window.SetBounds(work.Left, work.Top, 64, 64);
         _dpi = _window.DpiScale;
         float s = _dpi;
@@ -544,9 +673,9 @@ internal sealed class AppPicker : IDisposable
         _pitchY = (TileH + TileGapY) * s;
         _iconSize = IconSize * s;
 
-        float width = MathF.Min(SheetW * s, work.Width - 2 * _margin - 12 * s);
-        _gridW = width - 2 * SidePad * s - 10 * s;
-        _columns = Math.Max(1, (int)((_gridW + TileGapX * s) / _pitchX));
+        float width = MathF.Min((adding ? WideSheetW : SheetW) * s, work.Width - 2 * _margin - 12 * s);
+        float inside = width - 2 * SidePad * s - (adding ? (IndexW + 6) * s : 10 * s);
+        _columns = Math.Max(1, (int)((inside + TileGapX * s) / _pitchX));
         _gridW = _columns * _pitchX - TileGapX * s;
 
         float available = vertical ? work.Height : dock.Top - work.Top - DockGap * s;
@@ -561,11 +690,15 @@ internal sealed class AppPicker : IDisposable
         _window.SetBounds((int)MathF.Round(x), (int)MathF.Round(y), (int)windowW, (int)windowH);
 
         _sheetRect = new RectangleF(_margin, _margin, width, height);
-        _gridLeft = _margin + SidePad * s + (width - 2 * SidePad * s - 10 * s - _gridW) / 2f;
+        _gridLeft = _margin + SidePad * s + (inside - _gridW) / 2f;
         _gridTop = _margin + HeaderH * s;
         _viewportH = height - HeaderH * s - SidePad * s;
         _viewport = new RectangleF(_gridLeft - 8 * s, _gridTop, _gridW + 16 * s, _viewportH);
         _closeButton = new RectangleF(_sheetRect.Right - (SidePad + 24) * s, _sheetRect.Top + (HeaderH - 24) * s / 2f, 24 * s, 24 * s);
+        // Where the adding sheet's search field lies, and its strip of letters.
+        float searchW = MathF.Min(SearchW * s, MathF.Max(140 * s, width - (SearchX + 300 + 64) * s));
+        _searchRect = new RectangleF(_sheetRect.Left + SearchX * s, _sheetRect.Top + (HeaderH - SearchH) * s / 2f, searchW, SearchH * s);
+        _indexRect = adding ? new RectangleF(_sheetRect.Right - (SidePad + IndexW) * s, _gridTop, IndexW * s, _viewportH) : RectangleF.Empty;
     }
 
     private void EnsureFonts()
@@ -578,6 +711,8 @@ internal sealed class AppPicker : IDisposable
         _labelCjk = _dock.CreateFont("标签", 10f);
         _tipLatin = _dock.CreateFont("Tooltip", 11f);
         _tipCjk = _dock.CreateFont("提示", 11f);
+        _searchFont = _dock.CreateFont("搜索", 11.5f);
+        _letterFont = _dock.CreateFont("A", 10.5f);
     }
 
     private Font LabelFont(string text) => text.Any(c => c >= 0x2E80) ? _labelCjk! : _labelLatin!;
@@ -593,12 +728,21 @@ internal sealed class AppPicker : IDisposable
     private int HitTest(Point p)
     {
         if (_closeButton.Contains(p)) return CloseButtonHover;
+        if (_indexRect.Contains(p)) return -1;   // the letters there are asked for apart (see LetterAt)
         if (!_viewport.Contains(p)) return -1;
         int row = (int)MathF.Floor((p.Y - _gridTop + _scroll) / _pitchY);
         int column = (int)MathF.Floor((p.X - _gridLeft) / _pitchX);
         if (row < 0 || column < 0 || column >= _columns) return -1;
         int index = row * _columns + column;
         return index < _tiles.Count ? index : -1;
+    }
+
+    /// <summary>The letter of the index under the pointer, or -1.</summary>
+    private int LetterAt(Point p)
+    {
+        if (!_indexRect.Contains(p) || _letterStep <= 0) return -1;
+        int letter = (int)MathF.Floor((p.Y - _indexRect.Top) / _letterStep);
+        return letter < _index.Count ? letter : -1;
     }
 
     // ---------------------------------------------------------------- input
@@ -619,6 +763,8 @@ internal sealed class AppPicker : IDisposable
             case WM_APP.PickerSnapshot: SnapshotTo(_picturePrefix); return 0;
             case WM.TIMER when (int)wParam == (int)TimerId.Close:
                 Win32.KillTimer(_window.Handle, wParam);
+                // The pointer is on the search field, or somebody is typing in it: the sheet is in use still.
+                if (_search.Visible && (_search.Focused || _search.UnderPointer())) return 0;
                 Close();
                 return 0;
             case WM.MOUSEMOVE: OnMouseMove(LayeredWindow.MousePoint(lParam), (wParam & 0x0001) != 0); return 0;
@@ -645,15 +791,28 @@ internal sealed class AppPicker : IDisposable
                 Close(); return 0;
             case WM.MBUTTONUP: Close(); return 0;
             case WM.MOUSEWHEEL:
-                Win32.KillTimer(_window.Handle, (nint)TimerId.Close);   // being scrolled means it is in use
-                // A wheel notch moves three rows, in the direction the wheel turned (up = towards the beginning).
-                int delta = (short)((long)lParam >> 16);
-                _scrollTarget = Math.Clamp(_scrollTarget - Math.Sign(delta) * 3 * _pitchY, 0, MaxScroll);
-                TrackFocus();
-                _pump.RequestFrame();
+                TurnWheel((short)((long)lParam >> 16));
                 return 0;
         }
         return null;
+    }
+
+    /// <summary>A wheel notch moves three rows, in the direction the wheel turned (up = towards the beginning).</summary>
+    private void TurnWheel(int delta)
+    {
+        Win32.KillTimer(_window.Handle, (nint)TimerId.Close);   // being scrolled means it is in use
+        _scrollTarget = Math.Clamp(_scrollTarget - Math.Sign(delta) * 3 * _pitchY, 0, MaxScroll);
+        TrackFocus();
+        _pump.RequestFrame();
+    }
+
+    /// <summary>The pointer moved over the search field: the sheet is in use, and no tile is hovered.</summary>
+    private void PointerOnSearch()
+    {
+        Win32.KillTimer(_window.Handle, (nint)TimerId.Close);
+        if (_hover == -1 && _hoverLetter == -1) return;
+        _hover = _hoverLetter = -1;
+        if (_open && !_closing) Render();
     }
 
     private void OnMouseMove(Point p, bool button)
@@ -672,8 +831,10 @@ internal sealed class AppPicker : IDisposable
             return;
         }
         int hover = button ? -1 : HitTest(p);
-        if (hover == _hover) return;
+        int letter = hover < 0 ? LetterAt(p) : -1;
+        if (hover == _hover && letter == _hoverLetter) return;
         _hover = hover;
+        _hoverLetter = letter;
         if (_open && !_closing) Render();
     }
 
@@ -746,7 +907,7 @@ internal sealed class AppPicker : IDisposable
     {
         int index = HitTest(p);
         if (index == CloseButtonHover) { Close(); return; }
-        if (index < 0) return;
+        if (index < 0) { Jump(LetterAt(p)); return; }   // a letter of the index, or nothing
         Tile tile = _tiles[index];
         if (tile.Read.Unread && !ReadNow(tile)) return;
         if (tile.Failed) return;
@@ -789,6 +950,8 @@ internal sealed class AppPicker : IDisposable
         {
             if (now - _popStart < PopSeconds) more = true; else _popIndex = -1;
         }
+        // The search field's window comes once the sheet has faded in, so that it does not jump ahead of it.
+        if (!_searchShown && !_closing && _fade >= 0.999f && _mode == SheetMode.Add) { _searchShown = true; ShowSearch(); }
         if (_open) Render();
         _pump.FrameHandled(more);
         if (_closing && !more) FinishClose();
@@ -827,16 +990,17 @@ internal sealed class AppPicker : IDisposable
         }
         using (var hintBrush = new SolidBrush(faint))
         {
-            var hintBox = new RectangleF(_sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f, _sheetRect.Top,
-                _closeButton.Left - 16 * _dpi - (_sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f), HeaderH * _dpi);
+            var hintBox = new RectangleF(MathF.Max(_searchRect.Right + 16 * _dpi, _sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f), _sheetRect.Top,
+                _closeButton.Left - 16 * _dpi - MathF.Max(_searchRect.Right + 16 * _dpi, _sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f), HeaderH * _dpi);
             using var rightAligned = new StringFormat(_plain) { Alignment = StringAlignment.Far };
             g.DrawString(_mode switch
             {
-                SheetMode.Add => "点击放到程序坞 · 右键放到更多应用 · 鼠标移开或点 ✕ 关闭",
+                SheetMode.Add => _query.Length > 0 ? $"找到 {_tiles.Count} 个 · 回车放到程序坞 · Esc 清空" : "点击放到程序坞 · 右键放到更多应用 · 鼠标移开或点 ✕ 关闭",
                 SheetMode.More => "点击打开 · 右键管理 · 鼠标移开或点 ✕ 关闭",
                 _ => "程序坞放不下的运行中的应用 · 点击切换到 · 右键更多",
             }, _hintFont!, hintBrush, hintBox, rightAligned);
         }
+        if (adding) DrawSearchField(g, a);
         if (_hover == CloseButtonHover)
         {
             using var ring = Imaging.RoundedRect(_closeButton, _closeButton.Width / 2f);
@@ -856,7 +1020,7 @@ internal sealed class AppPicker : IDisposable
             var box = new RectangleF(_sheetRect.Left, _gridTop, _sheetRect.Width, _viewportH);
             g.DrawString(_mode switch
             {
-                SheetMode.Add => _listing ? "正在读取应用列表…" : "没有读到应用列表。可以用右键菜单里的「添加文件或快捷方式…」手动选择。",
+                SheetMode.Add => _query.Length > 0 ? $"没有找到“{_query}”\n换个说法试试，或按 Esc 清空" : _listing ? "正在读取应用列表…" : "没有读到应用列表。可以用右键菜单里的「添加文件或快捷方式…」手动选择。",
                 SheetMode.More => "还没有放到“更多应用”的应用。\n右键程序坞 → “添加应用…”，在面板里对应用点右键，就会放到这里。",
                 _ => "没有在等待的应用。",
             }, _noteFont!, brush, box, _note);
@@ -871,10 +1035,54 @@ internal sealed class AppPicker : IDisposable
                 DrawTile(g, _tiles[i], rect, i == _hover, i == _popIndex, text, glass);
             }
             g.ResetClip();
-            DrawScrollBar(g, faint);
+            DrawScrollBar(g, text, dark);
+            if (adding) DrawIndex(g, text, glass);
             DrawTooltip(g, text);
         }
         _window.Present((byte)a);
+    }
+
+    private static SearchColours SearchColours(bool dark) => dark
+        ? new(Color.FromArgb(255, 255, 255), Color.FromArgb(46, 48, 54), Color.FromArgb(92, 94, 102), Color.FromArgb(170, 172, 178))
+        : new(Color.FromArgb(26, 28, 32), Color.FromArgb(248, 248, 250), Color.FromArgb(214, 214, 218), Color.FromArgb(138, 140, 146));
+
+    /// <summary>The search field as the sheet draws it: the field's own window lies over it while the sheet is up; a picture shows this alone.</summary>
+    private void DrawSearchField(Graphics g, int alpha)
+    {
+        float s = _dpi;
+        SearchColours colours = SearchColours(_dock.DarkTheme);
+        int of;
+        lock (_gate) of = _listed.Count;
+        bool looking = _query.Length > 0;
+        using var shape = Imaging.RoundedRect(_searchRect, SearchRadius * s);
+        using (var fill = new SolidBrush(Color.FromArgb(alpha, colours.Back))) g.FillPath(fill, shape);
+        using (var edge = new Pen(Color.FromArgb(alpha, colours.Border), MathF.Max(1f, s))) g.DrawPath(edge, shape);
+        float r = 4.2f * s, cx = _searchRect.Left + 14 * s, cy = _searchRect.Top + _searchRect.Height / 2f;
+        using (var pen = new Pen(Color.FromArgb(alpha, colours.Quiet), MathF.Max(1.4f, 1.5f * s)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            g.DrawEllipse(pen, cx - r, cy - r, 2 * r, 2 * r);
+            g.DrawLine(pen, cx + r * 0.72f, cy + r * 0.72f, cx + r * 1.8f, cy + r * 1.8f);
+        }
+        string said = looking ? _query : of > 0 ? $"搜索 · 共 {of} 个应用" : "搜索应用";
+        var box = new RectangleF(_searchRect.Left + 30 * s, _searchRect.Top, _searchRect.Width - 40 * s, _searchRect.Height);
+        using var format = new StringFormat(_plain) { Trimming = StringTrimming.EllipsisCharacter };
+        using var brush = new SolidBrush(Color.FromArgb(alpha, looking ? colours.Text : colours.Quiet));
+        g.DrawString(said, _searchFont!, brush, box, format);
+    }
+
+    /// <summary>The search field's window, over the field the sheet draws. Should it not come up, the sheet goes on without it.</summary>
+    private void ShowSearch()
+    {
+        try
+        {
+            int of;
+            lock (_gate) of = _listed.Count;
+            _search.Placeholder = of > 0 ? $"搜索 · 共 {of} 个应用" : "搜索应用";
+            var bounds = new Rectangle(_window.Bounds.Left + (int)MathF.Round(_searchRect.Left), _window.Bounds.Top + (int)MathF.Round(_searchRect.Top),
+                (int)MathF.Round(_searchRect.Width), (int)MathF.Round(_searchRect.Height));
+            _search.Show(bounds, _window.Handle, _searchFont!, _searchFont!, SearchColours(_dock.DarkTheme), SearchRadius, _dpi);
+        }
+        catch (Exception ex) { Log.Error($"app sheet: the search field could not be shown: {ex.Message}"); }
     }
 
     /// <param name="glass">Colour of the hover highlight.</param>
@@ -946,18 +1154,45 @@ internal sealed class AppPicker : IDisposable
         }
     }
 
-    private void DrawScrollBar(Graphics g, Color tint)
+    /// <summary>Plain to see: the list goes on further than it shows. At the right edge of the sheet, under the close button's side.</summary>
+    private void DrawScrollBar(Graphics g, Color tint, bool dark)
     {
         float content = Rows * _pitchY - (_pitchY - _tileH);
         if (content <= _viewportH + 1) return;
-        float trackX = _sheetRect.Right - SidePad * _dpi + 3 * _dpi;
-        float thumb = MathF.Max(36 * _dpi, _viewportH * _viewportH / content);
+        float s = _dpi, width = 5 * s;
+        float trackX = _sheetRect.Right - 11 * s;
+        float thumb = MathF.Max(36 * s, _viewportH * _viewportH / content);
         float travel = _viewportH - thumb;
         float y = _viewport.Top + (MaxScroll > 0 ? _scroll / MaxScroll * travel : 0);
-        using var track = new SolidBrush(Color.FromArgb(tint.A * 22 / 100, tint));
-        using var knob = new SolidBrush(Color.FromArgb(tint.A * 70 / 100, tint));
-        g.FillRectangle(track, trackX, _viewport.Top, 4 * _dpi, _viewportH);
-        g.FillRectangle(knob, trackX, y, 4 * _dpi, thumb);
+        using var track = new SolidBrush(Color.FromArgb(tint.A * 16 / 100, tint));
+        using var knob = new SolidBrush(Color.FromArgb(tint.A * (dark ? 62 : 48) / 100, tint));
+        using var trackShape = Imaging.RoundedRect(new RectangleF(trackX, _viewport.Top, width, _viewportH), width / 2);
+        using var knobShape = Imaging.RoundedRect(new RectangleF(trackX, y, width, thumb), width / 2);
+        g.FillPath(track, trackShape);
+        g.FillPath(knob, knobShape);
+    }
+
+    /// <summary>The letters the list goes by, on the right of the adding sheet: the one in view stands out, a click on one takes the list there.</summary>
+    private void DrawIndex(Graphics g, Color text, Color glass)
+    {
+        if (_index.Count < 2 || _letterStep <= 0) return;
+        // Which letter is at the top of the view.
+        int first = (int)MathF.Floor(_scroll / _pitchY) * _columns;
+        int current = 0;
+        for (int i = 0; i < _index.Count; i++) if (_index[i].First <= first) current = i;
+        for (int i = 0; i < _index.Count; i++)
+        {
+            var slot = new RectangleF(_indexRect.Left, _indexRect.Top + i * _letterStep, _indexRect.Width, _letterStep);
+            if (i == _hoverLetter)
+            {
+                using var light = Imaging.RoundedRect(new RectangleF(slot.Left + 1 * _dpi, slot.Top + 1 * _dpi, slot.Width - 2 * _dpi, slot.Height - 2 * _dpi), 5 * _dpi);
+                using var fill = new SolidBrush(glass);
+                g.FillPath(fill, light);
+            }
+            char letter = _index[i].Letter;
+            using var ink = new SolidBrush(i == current ? text : Color.FromArgb(text.A * 68 / 100, text));
+            g.DrawString(letter == '#' ? "#" : letter.ToString(), _letterFont!, ink, slot, _centered);
+        }
     }
 
     /// <summary>The full name of the hovered entry whenever the label under the icon had to be cut short.</summary>
@@ -1018,15 +1253,19 @@ internal sealed class AppPicker : IDisposable
 
     /// <summary>
     /// Development aid: lays the sheet out where it would appear, reads its list and every entry, and
-    /// saves the surface alone and composited over the wallpaper, without showing the window.
+    /// saves the surface alone and composited over the wallpaper, without showing the window. <paramref name="find"/>
+    /// is what the search field would say.
     /// </summary>
-    public void Preview(string prefix, int scrollRows = 0, SheetMode mode = SheetMode.Add)
+    public void Preview(string prefix, int scrollRows = 0, SheetMode mode = SheetMode.Add, string find = "")
     {
         _mode = mode;
         _open = true;
         _closing = false;
         _fade = 1;
         _hover = -1;
+        _hoverLetter = -1;
+        _query = _mode == SheetMode.Add ? find.Trim() : "";
+        lock (_gate) _matching = null;
         _clock.Restart();
         lock (_gate)
         {
@@ -1054,8 +1293,10 @@ internal sealed class AppPicker : IDisposable
         SavePictures(prefix);
         Log.Info($"app sheet preview ({Name(_mode)}): {_tiles.Count} tiles, unresolved {_tiles.Count(t => t.Info is null)}, without icon {_tiles.Count(t => t.Info is not null && t.Icon is null)}, " +
             $"{_tiles.Count(t => t.Where == AppGroup.Dock)} on the dock, {_tiles.Count(t => t.Where == AppGroup.More)} in more apps, running {_tiles.Count(t => t.Running)}, " +
-            $"scroll {_scroll:F0}/{MaxScroll:F0}, {_columns} columns, {Rows} rows, read in {_clock.ElapsedMilliseconds} ms");
+            $"scroll {_scroll:F0}/{MaxScroll:F0}, {_columns} columns, {Rows} rows, read in {_clock.ElapsedMilliseconds} ms"
+            + (_query.Length > 0 ? $"; looking for '{_query}'" : "") + $"; index {string.Join("", _index.Select(entry => entry.Letter == '#' ? "#" : entry.Letter.ToString()))}");
         _open = false;
+        _query = "";
         _tiles.Clear();
         DropFolded();
         lock (_gate)
