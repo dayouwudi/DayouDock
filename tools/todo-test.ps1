@@ -76,7 +76,7 @@ try {
         if ($order[$i] -match 'DayouDock\.LayeredWindow\s.*"DayouDock\.Todo"') { $cardAt = $i }
         if ($order[$i] -match 'DayouDock\.Desktop') { $deskAt = $i }
     }
-    "2. the card is #$cardAt in the order of windows, our desktop #$deskAt   (expected: the card right before our desktop)"
+    "2. the card is #$cardAt in the order of windows, our desktop #$deskAt   (expected: the card before our desktop, the calendar's card may lie between)"
 
     Assert-UserStillAway "step 3"
     # 3. Two to-dos, typed into the box as the keyboard would.
