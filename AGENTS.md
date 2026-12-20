@@ -137,7 +137,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 | 命令 | 作用 |
 |---|---|
 | `--preview <前缀> [悬停的图标序号] [多几个运行中的应用] [drag=clock:380,80] [hover=todo:2]` | 在屏幕外把程序坞、桌面和卡片画一遍，存成以前缀开头的 png |
-| `--picker-preview <前缀> [滚动几行] [多几个运行中的应用] [find=sap]`，`--more-preview`，`--running-preview` | 三种面板的预览，参数相同 |
+| `--picker-preview <前缀> [滚动几行] [多几个运行中的应用] [find=out]`，`--more-preview`，`--running-preview` | 三种面板的预览，参数相同 |
 | `--snapshot <前缀>`，`--psnapshot <前缀>` | 向运行中的程序坞、面板要一张它此刻画面的图 |
 | `--poke <动作>…` | 向运行中的程序坞发合成的鼠标、键盘消息，动作依次执行 |
 | `--apps <输出文件> [图标尺寸]` | 导出开始菜单的应用清单，以及每个条目解析、读图标各花了多久 |
