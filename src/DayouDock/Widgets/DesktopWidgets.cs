@@ -6,10 +6,11 @@ using DayouDock.Platform;
 namespace DayouDock.Widgets;
 
 /// <summary>
-/// The cards lying on our own desktop (the world clock, the to-do list): at the top right of the screen, one under
-/// the other, unless they were carried elsewhere (the configuration keeps where). They exist only while our own
-/// desktop is shown, go to the bottom of the order of windows whenever the desktop puts itself back in place, and
-/// are brought in line with the configuration by <see cref="Apply"/>.
+/// The cards lying on our own desktop: the world clock and the to-do list at the top right of the screen, one under
+/// the other, and the calendar in a column of its own to the left of them — unless they were carried elsewhere (the
+/// configuration keeps where). They exist only while our own desktop is shown, go to the bottom of the order of
+/// windows whenever the desktop puts itself back in place, and are brought in line with the configuration by
+/// <see cref="Apply"/>.
 /// </summary>
 internal sealed class DesktopWidgets : IDisposable
 {
@@ -19,6 +20,7 @@ internal sealed class DesktopWidgets : IDisposable
     private readonly TodoStore _todos;
     private WorldClock? _clock;
     private TodoWidget? _todo;
+    private CalendarWidget? _calendar;
 
     /// <summary>True while a development picture is made: the cards are drawn, their windows stay hidden.</summary>
     public bool Previewing { get; set; }
@@ -33,7 +35,7 @@ internal sealed class DesktopWidgets : IDisposable
         desktop.CoverMayHaveChanged += UncoverThem;
     }
 
-    public bool Any => _clock is not null || _todo is not null;
+    public bool Any => _clock is not null || _todo is not null || _calendar is not null;
 
     /// <summary>Brings the cards in line with the configuration and with whether our own desktop is showing.</summary>
     public void Apply()
@@ -74,7 +76,26 @@ internal sealed class DesktopWidgets : IDisposable
             _todo.Placed = Where(todo.Place);
         }
 
+        CalendarSettings calendar = _config.Calendar;
+        if (!desktop || !calendar.Enabled)
+        {
+            if (_calendar is not null) Log.Info("calendar: gone");
+            _calendar?.Dispose();
+            _calendar = null;
+        }
+        else
+        {
+            if (_calendar is null)
+            {
+                _calendar = new CalendarWidget(_dock) { MenuRequested = ShowCalendarMenu };
+                _calendar.PlacedByHand += where => Keep(calendar, where);
+            }
+            _calendar.Placed = Where(calendar.Place);
+        }
+
         Update();
+
+        if (_calendar is { } shown && !Previewing) shown.Start();
     }
 
     /// <summary>Where a card was put by hand, as the card is told (null: nowhere yet).</summary>
@@ -82,7 +103,23 @@ internal sealed class DesktopWidgets : IDisposable
 
     /// <summary>
     /// Where a card was just put by hand goes into the configuration, saved at once: it must not be lost to a crash.
-    /// The others, not moved by anybody, are stacked again: with the clock gone from the top, the to-do list moves up.
+    /// </summary>
+    private void Keep(TodoSettings settings, PointF where)
+    {
+        settings.Place = new CardPlace { Left = Math.Round(where.X, 1), Top = Math.Round(where.Y, 1) };
+        _config.Save();
+    }
+
+    private void Keep(CalendarSettings settings, PointF where)
+    {
+        settings.Place = new CardPlace { Left = Math.Round(where.X, 1), Top = Math.Round(where.Y, 1) };
+        _config.Save();
+    }
+
+    /// <summary>
+    /// Where a card was just put by hand goes into the configuration, saved at once: it must not be lost to a crash.
+    /// The clock gone from the top of the first column, the to-do list moves up; and the calendar takes the first
+    /// column when nothing is left in it.
     /// </summary>
     private void Keep(WorldClockSettings settings, PointF where)
     {
@@ -91,33 +128,36 @@ internal sealed class DesktopWidgets : IDisposable
         Update();
     }
 
-    private void Keep(TodoSettings settings, PointF where)
-    {
-        settings.Place = new CardPlace { Left = Math.Round(where.X, 1), Top = Math.Round(where.Y, 1) };
-        _config.Save();
-    }
-
     /// <summary>Places, makes the glass and paints every card, each as far as it needs it.</summary>
     public void Update()
     {
-        // The cards nobody moved are stacked from the top of the screen; one that was moved leaves the rest of the stack where it was.
-        float below = WidgetWindow.EdgeGap;   // the top of the next card, from the top of the screen
+        // The cards nobody moved are stacked from the top of the screen at its right edge. The calendar gets a column of
+        // its own to the left of theirs; only when they were both moved away does it take theirs.
+        float below = WidgetWindow.EdgeGap;   // where the next card of the first column goes, from the top of the screen
+        float column = 0;                     // how far that column reaches in from the right edge of the screen
         if (_clock is { } clock)
         {
             clock.Previewing = Previewing;
             clock.RestsOn(Underneath(clock));
             float bottom = clock.Update(Monitor, below);
-            below = clock.Placed is null ? bottom : below;
+            if (clock.Placed is null) { below = bottom; column = clock.WidthDips; }
         }
         if (_todo is { } todo)
         {
             todo.Previewing = Previewing;
             todo.RestsOn(Underneath(todo));
-            todo.Update(Monitor, below);
+            float bottom = todo.Update(Monitor, below);
+            if (todo.Placed is null) { below = bottom; column = Math.Max(column, todo.WidthDips); }
+        }
+        if (_calendar is { } calendar)
+        {
+            calendar.Previewing = Previewing;
+            calendar.RestsOn(Underneath(calendar));
+            calendar.Update(Monitor, WidgetWindow.EdgeGap, column > 0 ? column + WidgetWindow.EdgeGap : 0);
         }
     }
 
-    /// <summary>The screen the dock is on, the whole of it: the cards keep to its top right.</summary>
+    /// <summary>The screen the dock is on, the whole of it: the cards keep to its right edge.</summary>
     private Rectangle Monitor => _dock.MonitorArea;
 
     /// <summary>
@@ -135,6 +175,7 @@ internal sealed class DesktopWidgets : IDisposable
         // The desktop's window is about to go to the very bottom: the cards go there first, so that it ends up below them.
         _clock?.GoToTheBottom();
         _todo?.GoToTheBottom();
+        _calendar?.GoToTheBottom();
         UncoverThem();
     }
 
@@ -142,18 +183,21 @@ internal sealed class DesktopWidgets : IDisposable
     {
         _clock?.Uncover();
         _todo?.Uncover();
+        _calendar?.Uncover();
     }
 
     // ---------------------------------------------------------------- what the menus ask for
 
     private void ShowClockMenu(Point at) => _dock.ShowClockMenu(at);
     private void ShowTodoMenu(Point at) => _dock.ShowTodoMenu(at, null);
+    private void ShowCalendarMenu(Point at) => _dock.ShowCalendarMenu(at);
 
-    /// <summary>A card back to where the cards go by default (“放回默认位置”); the other is stacked around it as before.</summary>
+    /// <summary>A card back to where the cards go by default (“放回默认位置”); the others are stacked around it as before.</summary>
     public void BackToTheDefault(string card)
     {
         if (card == "clock") _clock?.Placed = null;
         else if (card == "todo") _todo?.Placed = null;
+        else if (card == "calendar") _calendar?.Placed = null;
         Update();
     }
 
@@ -175,7 +219,7 @@ internal sealed class DesktopWidgets : IDisposable
 
     /// <summary>What the minute brings, now, for every card: said in the log (<c>--poke clocktick</c>).</summary>
     public string Tick(bool paintAnyway) =>
-        string.Join("; ", new[] { _clock?.Tick(paintAnyway), _todo?.Tick(paintAnyway) }.Where(part => part is not null));
+        string.Join("; ", new[] { _clock?.Tick(paintAnyway), _todo?.Tick(paintAnyway), _calendar?.Tick(paintAnyway) }.Where(part => part is not null));
 
     /// <summary>Adds a time zone to the world clock or takes it out, as choosing it in the menu does (<c>--poke zone:…</c>).</summary>
     public string ToggleZone(string id) => _dock.ToggleClockZone(id);
@@ -200,20 +244,26 @@ internal sealed class DesktopWidgets : IDisposable
     {
         "clock" => _clock?.CarryForPicture(x, y) ?? "no world clock is shown",
         "todo" => _todo?.CarryForPicture(x, y) ?? "no to-do list is shown",
+        "calendar" => _calendar?.CarryForPicture(x, y) ?? "no calendar is shown",
         _ => $"no card is called '{card}'",
     };
 
-    /// <summary>For a development picture: the pointer as if resting on line <paramref name="line"/> of a card (<c>--preview … hover=todo:2</c>).</summary>
-    public string Hover(string card, int line) => card switch
+    /// <summary>
+    /// For a development picture: the pointer as if resting on line <paramref name="line"/> of the to-do list
+    /// (<c>hover=todo:2</c>), or at window pixels x,y of the calendar (<c>hover=calendar:120,90</c>).
+    /// </summary>
+    public string Hover(string card, int line, int x, int y) => card switch
     {
         "todo" => _todo?.HoverForPicture(line) ?? "no to-do list is shown",
-        _ => $"no card is called '{card}' takes the pointer",
+        "calendar" => _calendar?.HoverForPicture(x, y) ?? "no calendar is shown",
+        _ => $"no card is called '{card}'",
     };
 
     public void SavePictures(string prefix)
     {
         _clock?.SavePictures(prefix + "-clock");
         _todo?.SavePictures(prefix + "-todo");
+        _calendar?.SavePictures(prefix + "-calendar");
     }
 
     public void Dispose()
@@ -224,5 +274,7 @@ internal sealed class DesktopWidgets : IDisposable
         _clock = null;
         _todo?.Dispose();
         _todo = null;
+        _calendar?.Dispose();
+        _calendar = null;
     }
 }

@@ -45,6 +45,7 @@ internal abstract class WidgetWindow : IDisposable
     private int _ticks;                           // minutes that passed since the card was shown
     private Rectangle _monitor;                   // the screen the card is on, as last placed
     private float _below;                         // where the default place puts it: DIPs from the top of the screen
+    private float _fromRight;                     // and how far in from the right edge of the screen (a second column)
 
     private bool _pressed, _dragging, _heldOnMover;   // the pointer: pressed on the card; carrying it; pressed where it can be carried from
     private Point _pressedAt, _grab;              // where the button went down; where the card is held
@@ -79,21 +80,23 @@ internal abstract class WidgetWindow : IDisposable
 
     /// <summary>
     /// Brings the card up to date: its place (top right of <paramref name="monitor"/> with its top <paramref name="below"/>
-    /// DIPs from the top of the screen, or where it was put by hand), its glass and what it shows. Nothing is done
-    /// twice that is already right. Returns where its bottom is from the top of the screen, in DIPs: where the next
-    /// card goes by default.
+    /// DIPs from the top of the screen, <paramref name="fromRight"/> DIPs in from the screen's right edge when it
+    /// belongs to a second column, or where it was put by hand), its glass and what it shows. Nothing is done twice
+    /// that is already right. Returns where its bottom is from the top of the screen, in DIPs: where the next card
+    /// goes by default.
     /// </summary>
-    public float Update(Rectangle monitor, float below)
+    public float Update(Rectangle monitor, float below, float fromRight = 0)
     {
         _monitor = monitor;
         _below = below;
+        _fromRight = fromRight;
         float dpi = Dock.Dpi;
         int gap = Px(dpi, EdgeGap), margin = Px(dpi, Margin);
         SizeF wanted = Measure() ?? new SizeF(0, 0);
         int width = Px(dpi, wanted.Width), height = Px(dpi, wanted.Height);
         var bounds = Placed is { } placed
             ? new Rectangle(monitor.X + Px(dpi, placed.X) - margin, monitor.Y + Px(dpi, placed.Y) - margin, width + 2 * margin, height + 2 * margin)
-            : new Rectangle(monitor.Right - gap - width - margin, monitor.Top + Px(dpi, below) - margin, width + 2 * margin, height + 2 * margin);
+            : new Rectangle(monitor.Right - Px(dpi, fromRight) - gap - width - margin, monitor.Top + Px(dpi, below) - margin, width + 2 * margin, height + 2 * margin);
         // Wherever it was put, the whole card stays on the screen.
         bounds.X = Math.Clamp(bounds.X, monitor.X - margin, monitor.Right - width - margin);
         bounds.Y = Math.Clamp(bounds.Y, monitor.Y - margin, monitor.Bottom - height - margin);
@@ -123,6 +126,9 @@ internal abstract class WidgetWindow : IDisposable
 
     /// <summary>What the card measures, in DIPs; null when there is nothing to show.</summary>
     protected abstract SizeF? Measure();
+
+    /// <summary>How wide the card is, in DIPs (0 when there is nothing to show).</summary>
+    public float WidthDips => Measure()?.Width ?? 0;
 
     /// <summary>Corner radius of the card, in DIPs.</summary>
     protected virtual float Radius => 18f;
@@ -236,7 +242,7 @@ internal abstract class WidgetWindow : IDisposable
     /// <summary>What the card shows changed size (the list grew, say): placed and painted again where it is.</summary>
     public void Relayout()
     {
-        if (!_disposed && _monitor.Width > 0) Update(_monitor, _below);
+        if (!_disposed && _monitor.Width > 0) Update(_monitor, _below, _fromRight);
     }
 
     // ---------------------------------------------------------------- carried by the pointer

@@ -30,6 +30,7 @@ internal enum Cmd : uint
     ClockToggle, ClockNight,
     TodoToggle, TodoClearDone, TodoItemToggle, TodoItemDelete,
     ClockBackToDefault, TodoBackToDefault,
+    CalendarToggle, CalendarBackToDefault,
     /// <summary>From here on: a time zone in the menu as it was shown (see <see cref="_zoneMenu"/>).</summary>
     ClockZoneBase = 1000,
 }
@@ -886,7 +887,7 @@ internal sealed class DockApp : IDisposable
         // Development aid: open the box a to-do is typed in, as a click on its line does.
         if (msg == WM_APP.TodoEdit) { Log.Info(_widgets.OpenTodoEdit()); return 0; }
         if (msg == WM_APP.TodoType) { Log.Info(_widgets.TypeTodo(_todoToType)); return 0; }
-        if (msg == WM_APP.CardHome) { Log.Info(BackToTheDefault(wParam == 0 ? "clock" : "todo")); return 0; }
+        if (msg == WM_APP.CardHome) { Log.Info(BackToTheDefault(wParam == 0 ? "clock" : wParam == 1 ? "todo" : "calendar")); return 0; }
         // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
         if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
@@ -1777,6 +1778,7 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: true);
         menu.Submenu("世界时钟", AppendClockMenu);
         menu.Submenu("待办", AppendTodoMenu);
+        menu.Submenu("日历", AppendCalendarMenu);
         menu.Submenu("设置", AppendSettings);
         RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
     }
@@ -1813,6 +1815,22 @@ internal sealed class DockApp : IDisposable
         menu.Separator();
         AppendSettings(menu);
         RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
+
+    /// <summary>The menu of the calendar card. The card's window never takes the focus, so the dock's window hosts it.</summary>
+    internal void ShowCalendarMenu(Point at)
+    {
+        using var menu = new MenuBuilder();
+        AppendCalendarMenu(menu);
+        menu.Separator();
+        AppendSettings(menu);
+        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
+
+    private void AppendCalendarMenu(MenuBuilder menu)
+    {
+        menu.Item(Cmd.CalendarToggle, "显示日历", isChecked: _config.Calendar.Enabled);
+        if (_config.Calendar.Place is not null) menu.Item(Cmd.CalendarBackToDefault, "放回默认位置");
     }
 
     /// <summary>Whether the clock shows, whether night is dimmed, and the zones: every time zone Windows knows, by part of the world.</summary>
@@ -2158,6 +2176,7 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
         menu.Submenu("世界时钟", AppendClockMenu);
         menu.Submenu("待办", AppendTodoMenu);
+        menu.Submenu("日历", AppendCalendarMenu);
         AppendSettings(menu);
         menu.Separator();
         menu.Item(Cmd.Exit, "退出 DayouDock");
@@ -2277,6 +2296,12 @@ internal sealed class DockApp : IDisposable
                 ApplyDesktop();
                 break;
             case Cmd.TodoClearDone: _widgets.ClearDoneTodos(); break;
+            case Cmd.CalendarToggle:
+                _config.Calendar.Enabled = !_config.Calendar.Enabled;
+                _config.Save();
+                ApplyDesktop();
+                break;
+            case Cmd.CalendarBackToDefault: Log.Info(BackToTheDefault("calendar")); break;
             case Cmd.ClockBackToDefault or Cmd.TodoBackToDefault:
                 BackToTheDefault(cmd == Cmd.ClockBackToDefault ? "clock" : "todo");
                 break;
@@ -2312,6 +2337,7 @@ internal sealed class DockApp : IDisposable
     {
         if (card == "clock") _config.WorldClock.Place = null;
         else if (card == "todo") _config.Todo.Place = null;
+        else if (card == "calendar") _config.Calendar.Place = null;
         else return $"no card is called '{card}'";
         _config.Save();
         _widgets.BackToTheDefault(card);
@@ -2396,7 +2422,7 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>Off-screen preview for development: settles the hover animation and saves the composed surface.</summary>
-    public void Preview(string path, int hoverIndex, int extraRunning = 0, IReadOnlyList<(string Card, float X, float Y)>? carried = null, (string Card, int Line)? hovered = null)
+    public void Preview(string path, int hoverIndex, int extraRunning = 0, IReadOnlyList<(string Card, float X, float Y)>? carried = null, (string Card, int Line, int X, int Y)? hovered = null)
     {
         while (_iconQueue.Count > 0) LoadNextIcon();   // an off-screen picture should show the finished dock
         if (extraRunning > 0) AddExampleRunningApps(extraRunning);
@@ -2419,7 +2445,7 @@ internal sealed class DockApp : IDisposable
         _widgets.Previewing = true;
         _widgets.Apply();
         foreach ((string card, float x, float y) in carried ?? []) Log.Info(_widgets.Carry(card, x, y));
-        if (hovered is { } on) Log.Info(_widgets.Hover(on.Card, on.Line));
+        if (hovered is { } on) Log.Info(_widgets.Hover(on.Card, on.Line, on.X, on.Y));
         SnapshotTo(path);
     }
 

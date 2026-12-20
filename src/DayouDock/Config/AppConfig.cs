@@ -66,6 +66,15 @@ public sealed class TodoSettings
     public CardPlace? Place { get; set; }
 }
 
+public sealed class CalendarSettings
+{
+    /// <summary>A card on our own desktop (to the left of the others) with a month: today, and a day clicked.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Where the card was put by hand (see <see cref="CardPlace"/>).</summary>
+    public CardPlace? Place { get; set; }
+}
+
 /// <summary>One thing to do. Files written before a field existed may lack it: the defaults hold then.</summary>
 public sealed class TodoItem
 {
@@ -111,6 +120,7 @@ public sealed partial class AppConfig
     public DesktopSettings Desktop { get; set; } = new();
     public WorldClockSettings WorldClock { get; set; } = new();
     public TodoSettings Todo { get; set; } = new();
+    public CalendarSettings Calendar { get; set; } = new();
     /// <summary>The Windows taskbar hides until the pointer touches the bottom edge of the screen, leaving the screen to the dock.</summary>
     public bool HideTaskbar { get; set; } = true;
 
