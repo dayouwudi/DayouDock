@@ -1,17 +1,15 @@
 # Headless interaction test for DayouDock: starts it, drives it with synthetic mouse messages, captures
 # snapshots of its surface, and measures what it costs while idle. Works even when the screen is locked.
-# The user's own config.json is backed up and restored.
-param([int]$IdleSeconds = 15)
+# The dock runs with a configuration of the test's own (see test-config.ps1); the user's is never touched.
+param([int]$IdleSeconds = 15, [switch]$Always)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $exe = if (Test-Path "$root\dist\DayouDock.exe") { "$root\dist\DayouDock.exe" } else { "$root\src\DayouDock\bin\Release\net10.0-windows\win-x64\DayouDock.exe" }
 $out = "$PSScriptRoot\out"
 [void][IO.Directory]::CreateDirectory($out)
-$dataDir = Join-Path $env:LOCALAPPDATA 'DayouDock'
-[void][IO.Directory]::CreateDirectory($dataDir)
-$config = Join-Path $dataDir 'config.json'
-$log = Join-Path $dataDir 'log.txt'
+. "$PSScriptRoot\test-config.ps1"
+Assert-UserAway -Always:$Always
 
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
@@ -31,9 +29,6 @@ function Get-Order { param([string]$Path)
 
 Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
-$backup = $null
-if (Test-Path $config) { $backup = [IO.File]::ReadAllText($config) }
-if (Test-Path $log) { Remove-Item $log }
 # First run (empty pinned list, never marked done) => default apps are detected; "always visible" keeps the test independent of the desktop.
 '{"Version":1,"ShowMode":"Always","IconSize":64,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":false,"Pinned":[]}' | Set-Content -Encoding UTF8 $config
 
@@ -72,6 +67,5 @@ try {
     Get-Content $log
 }
 finally {
-    Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
-    if ($null -ne $backup) { [IO.File]::WriteAllText($config, $backup) } elseif (Test-Path $config) { Remove-Item $config }
+    Restore-UserDock
 }

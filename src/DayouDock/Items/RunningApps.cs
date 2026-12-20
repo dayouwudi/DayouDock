@@ -100,6 +100,17 @@ internal sealed class RunningApps : IDisposable
     }
 
     /// <summary>
+    /// The dock itself switched to a window (a click on its icon). The hook notes it when Windows grants the switch;
+    /// this also notes it when Windows refuses it, so that an app asked for from behind the overflow entry is not
+    /// left hidden right after it was asked for.
+    /// </summary>
+    public void NoteActivated(nint hwnd)
+    {
+        lock (_gate)
+            if (_windows.TryGetValue(hwnd, out AppWindow? window)) window.LastActive = ++_activeStamp;
+    }
+
+    /// <summary>
     /// Re-enumerates every application window, then raises <see cref="Scanned"/> and, if needed, <see cref="Changed"/>.
     /// <paramref name="raiseEvents"/> is false only for the background first scan, whose owner raises them itself.
     /// </summary>

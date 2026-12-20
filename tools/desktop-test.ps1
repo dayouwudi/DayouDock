@@ -1,6 +1,7 @@
 # Test of our own desktop on the published build. Its window must sit above the Windows desktop (so over its icons) and
 # below every other window, stay through "show the desktop" (what Win+D does), paint a chosen picture, and go away when
-# it is switched off or when DayouDock ends. Swaps in a test config and puts the user's config back.
+# it is switched off or when DayouDock ends. Runs the dock with a configuration of the test's own; the user's is never
+# touched (see test-config.ps1).
 # The quiet part runs at any time: it reads the window's state and its place in the order of windows, asks it for a
 # picture of itself (PrintWindow, so the screen itself need not be free), and measures what it costs while idle.
 # The other part opens a Notepad of its own (closed again, that one process) and toggles the Windows desktop twice (all
@@ -14,9 +15,8 @@ if (-not $Exe) { $Exe = if (Test-Path "$root\dist\DayouDock.exe") { "$root\dist\
 $out = "$PSScriptRoot\out"
 [void][IO.Directory]::CreateDirectory($out)
 Get-ChildItem $out -Filter 'd*-*.png' -ErrorAction SilentlyContinue | Remove-Item
-$dataDir = Join-Path $env:LOCALAPPDATA 'DayouDock'
-$config = Join-Path $dataDir 'config.json'
-$log = Join-Path $dataDir 'log.txt'
+. "$PSScriptRoot\test-config.ps1"
+Assert-UserAway -Always:$Always   # the whole test takes over the dock, its quiet part included
 $picture = "$out\d-wallpaper-test.png"
 
 Add-Type -TypeDefinition @'
@@ -124,8 +124,6 @@ $idleMs = [int](& "$PSScriptRoot\idle.ps1")
 "inactive for $([math]::Round($idleMs / 1000)) s"
 $active = $Always -or $idleMs -ge $IdleMinutes * 60000
 
-$backup = $null
-if (Test-Path $config) { $backup = [IO.File]::ReadAllText($config) }
 $toggled = $false
 try {
     # ---------------------------------------------------------------- quiet part
@@ -168,6 +166,7 @@ try {
 
     # ---------------------------------------------------------------- part that needs the screen
     if (-not $active) { "the part with Notepad and showing the desktop was skipped: the user is at the machine (use -Always to run it)"; return }
+    Assert-UserStillAway "before the part with Notepad"
     Set-Config '{}'
     Start-Dock
     $notepads = @(Get-Process Notepad -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
@@ -200,11 +199,13 @@ try {
 
     if (-not $SkipToggle) {
         # "Show the desktop", twice: ours must stay, the Windows desktop must not come to the front.
+        Assert-UserStillAway "before showing the desktop"
         Toggle-Desktop; $toggled = $true
         Start-Sleep -Milliseconds 2500
         "after showing the desktop: $(Describe-Desktop)"
         Shot 'd6-showdesktop'
         Print-Order (Get-Order) $handle
+        Assert-UserStillAway "before showing the windows again"
         Toggle-Desktop; $toggled = $false
         Start-Sleep -Milliseconds 2500
         "after showing the windows again: $(Describe-Desktop)"
@@ -220,6 +221,5 @@ try {
 }
 finally {
     if ($toggled) { Toggle-Desktop }
-    Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
-    if ($null -ne $backup) { [IO.File]::WriteAllText($config, $backup) } elseif (Test-Path $config) { Remove-Item $config }
+    Restore-UserDock
 }

@@ -22,7 +22,7 @@ internal enum Cmd : uint
     SizeSmall, SizeMedium, SizeLarge,
     MagOff, MagSmall, MagMedium, MagLarge,
     AutoStart, ItemOpen, ItemNew, ItemCloseWindow, ItemPin, ItemUnpin, ItemShowInFolder, AddFile,
-    MoreOpen, ItemToMore, ItemPinToMore,
+    MoreOpen, ItemToMore, ItemPinToMore, OverflowOpen,
     DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
     HideTaskbar,
@@ -48,6 +48,7 @@ internal sealed class DockApp : IDisposable
     private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start): time enough to reach it
     private const int EdgePollMs = 150;                      // only while the pointer rests on the edge wire: is it still there?
     private const int QuietMs = 10000;                       // no change among the windows for this long: the activity is over
+    private const int RefitDelayMs = 3000;                   // the fitted icon size has stayed the same this long: the pictures are made again for it
     private const long TrimGrowthBytes = 4L << 20;           // committed memory grown by this much since the last trim: trim again
     private const int RescanDebounceMs = 70;
     private const int OverlapDebounceMs = 160;               // window drags arrive in bursts; check overlap less often
@@ -57,7 +58,7 @@ internal sealed class DockApp : IDisposable
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
 
-    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, Edge = 4, TrimCheck = 5, LaunchBase = 1000 }
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, Edge = 4, TrimCheck = 5, Tooltip = 6, Refit = 7, LaunchBase = 1000 }
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -83,6 +84,8 @@ internal sealed class DockApp : IDisposable
     private int _firstRunningIndex = -1;
     private int _nextOrder;
     private DockItem? _moreEntry;            // the fixed icon at the end of the kept ones that opens the "more apps" sheet
+    private DockItem? _overflowEntry;        // behind it wait the running apps that do not fit on the dock
+    private readonly List<DockItem> _folded = new();   // those running apps, in the order they started
     private bool _dropOnMore;                // a drag is hovering that icon
 
     private DockMetrics _m = DockMetrics.Create(1f, 64, 1.6, false);
@@ -133,6 +136,7 @@ internal sealed class DockApp : IDisposable
     public DockApp(AppConfig config, bool showWelcome)
     {
         _config = config;
+        FitIconSize = Math.Clamp(config.IconSize, MinIconDip, 128);
         _welcomePending = showWelcome;
         _window = new LayeredWindow(0, 0, 64, 64, "DayouDock");
         _window.MessageHandler = OnMessage;
@@ -171,6 +175,7 @@ internal sealed class DockApp : IDisposable
             else { _pinned.Add(item); PrepareSprites(item); }
         }
         _moreEntry = CreateMoreEntry();
+        _overflowEntry = CreateOverflowEntry();
         Log.Info($"startup: {tItems:F0} ms after the metrics, {Log.MsSinceStart() - tItems:F0} ms to resolve and prepare {_pinned.Count} pinned icons" +
             (_more.Count > 0 ? $" and {_more.Count} kept in more apps" : ""));
         double tWallpaper = Log.MsSinceStart();
@@ -228,9 +233,103 @@ internal sealed class DockApp : IDisposable
         _monitorArea = Win32.GetMonitorInfoW(monitor, ref info) ? info.rcMonitor : _workArea;
     }
 
+    /// <summary>Rebuilds the measurements for the icon size in use: the configured one, or a smaller one while that does not fit.</summary>
     private void RebuildMetrics() =>
-        _m = DockMetrics.Create(_window.DpiScale, Math.Clamp(_config.IconSize, 32, 128), Math.Clamp(_config.Magnification, 1.0, 3.0),
-            _config.Edge != DockEdge.Bottom);
+        _m = DockMetrics.Create(_window.DpiScale, FitIconSize, Math.Clamp(_config.Magnification, 1.0, 3.0), _config.Edge != DockEdge.Bottom);
+
+    /// <summary>Icon size in use, in DIPs: never above the configured size; below it only while the dock would not fit otherwise.</summary>
+    private int FitIconSize { get; set; }
+
+    /// <summary>
+    /// Makes the icons as large as the edge of the screen allows with <paramref name="items"/> on the dock, down to
+    /// <see cref="MinIconDip"/> at the most. They grow back only once two sizes more would fit, so that an app coming
+    /// or going near the limit does not make them flicker between two sizes.
+    /// </summary>
+    private void FitToScreen(int items, bool separator)
+    {
+        int wanted = Math.Clamp(_config.IconSize, MinIconDip, 128);
+        int largest = wanted;
+        while (largest > MinIconDip && DockMetrics.PlateLength(_window.DpiScale, largest, items, separator) > AvailableLength()) largest--;
+        int size = Math.Min(wanted, FitIconSize);
+        if (largest < size) size = largest;
+        else if (largest >= size + 2) size = Math.Min(wanted, largest);
+        if (size == FitIconSize) return;
+        bool grew = size > FitIconSize;
+        if (grew) Log.Info($"{items} icons fit again at {size} px (were {FitIconSize})");
+        else Log.Info($"{items} icons do not fit at {FitIconSize} px on this edge: {size} px until there is room again");
+        FitIconSize = size;
+        RebuildMetrics();
+        // The pictures were made for the other size. Smaller icons are served by shrinking them and larger ones by
+        // stretching, so there is no hurry: once the size has stayed the same for a moment (apps opening one after
+        // another move it more than once), they are made again for it. See OnTimer.
+        Win32.SetTimer(_window.Handle, (nint)TimerId.Refit, RefitDelayMs, 0);
+    }
+
+    /// <summary>Room along the edge of the screen for the plate: the work area, less the shadow and a little air at both ends.</summary>
+    private float AvailableLength()
+    {
+        float spare = 2 * DockMetrics.Px(_window.DpiScale, DockMetrics.ShadowMarginDip + 10);
+        return Math.Max(0, (_m.Vertical ? _workArea.Height : _workArea.Width) - spare);
+    }
+
+    /// <summary>
+    /// How many of <paramref name="running"/> running apps fit behind the separator next to <paramref name="kept"/> icons,
+    /// the overflow entry taking a slot as soon as one of them is left out.
+    /// </summary>
+    private int RunningCapacity(int kept, int running)
+    {
+        float available = AvailableLength();
+        bool Fits(int shown, bool overflow) =>
+            DockMetrics.PlateLength(_window.DpiScale, FitIconSize, kept + shown + (overflow ? 1 : 0), shown > 0) <= available;
+        if (Fits(running, false)) return running;
+        for (int shown = running - 1; shown >= 0; shown--)
+            if (Fits(shown, true)) return shown;
+        return 0;
+    }
+
+    /// <summary>The running apps that are not kept on the dock, in the order they started.</summary>
+    private List<DockItem> RunningInOrder() => _config.ShowRunningApps ? _runningItems.Values.OrderBy(i => i.Order).ToList() : new();
+
+    /// <summary>
+    /// Which of the <paramref name="running"/> apps wait behind the overflow entry next to <paramref name="kept"/> icons
+    /// when the dock cannot hold them all: the ones that were last in front longest ago, in the order they started.
+    /// </summary>
+    private List<DockItem> FoldThese(List<DockItem> running, int kept)
+    {
+        int capacity = RunningCapacity(kept, running.Count);
+        if (capacity >= running.Count) return new();
+        var waiting = running.OrderBy(LastUsed).Take(running.Count - capacity).ToHashSet();
+        return running.Where(waiting.Contains).ToList();
+    }
+
+    /// <summary>When the app was last in front: the order in which running apps give way once the dock is full.</summary>
+    private static long LastUsed(DockItem item)
+    {
+        long last = 0;
+        foreach (AppWindow window in item.Windows) last = Math.Max(last, window.LastActive);
+        // Never in front since the dock started: such an app gives way before any that was, the one that started first first.
+        return last > 0 ? last : long.MinValue / 2 + item.Order;
+    }
+
+    /// <summary>Makes every icon's pictures again for the size in use: the real icons are asked for from the shell, one per message; the old pictures stay until replaced.</summary>
+    private void RefitSprites()
+    {
+        Log.Info($"pictures made again for {_pinned.Count + _runningItems.Count} icons at {FitIconSize} px: private {PrivateBytes() / 1048576.0:F1} MB with the pictures of the size before");
+        foreach (DockItem item in _pinned) RebuildSprites(item);
+        foreach (DockItem item in _runningItems.Values) RebuildSprites(item);
+        if (_moreEntry is { } more) RebuildSprites(more);
+    }
+
+    /// <summary>
+    /// The pictures of the overflow entry are made when apps first wait behind it and let go when none do any more:
+    /// most docks never show it. They are drawn here, not fetched from the shell, so this costs a moment or nothing.
+    /// </summary>
+    private void FitOverflowEntry()
+    {
+        if (_overflowEntry is not { } overflow) return;
+        if (_folded.Count == 0) overflow.Sprites.Clear();
+        else if (!overflow.Sprites.SizedFor(_m.IconBase, _m.IconMax)) RebuildSprites(overflow);
+    }
 
     /// <summary>Shows a lettered tile at once and queues the real icon: the dock must never wait on the shell.</summary>
     private void PrepareSprites(DockItem item)
@@ -243,8 +342,9 @@ internal sealed class DockApp : IDisposable
     /// <summary>Sizes changed: refetch real icons (old sprites stay visible meanwhile), redraw placeholders.</summary>
     private void RebuildSprites(DockItem item)
     {
-        // The "more apps" icon is drawn here, not fetched from the shell.
+        // The "more apps" icon and the overflow entry are drawn here, not fetched from the shell.
         if (item == _moreEntry) { item.Sprites.Build(MoreGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax); return; }
+        if (item == _overflowEntry) { item.Sprites.Build(OverflowGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax); return; }
         if (item.HasRealIcon) QueueIcon(item);
         else item.Sprites.Build(Placeholder(item.Info.Name), _m.IconBase, _m.IconMax);
     }
@@ -337,21 +437,69 @@ internal sealed class DockApp : IDisposable
         return item;
     }
 
+    /// <summary>A squircle tile with three window frames stacked: the mark of the running apps waiting behind it.</summary>
+    private static Bitmap OverflowGlyph(int size)
+    {
+        var master = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        using var g = Imaging.CreateGraphics(master);
+        float side = size * 0.84f, o = (size - side) / 2f;
+        var tile = new RectangleF(o, o, side, side);
+        using var shape = Imaging.Squircle(tile);
+        using var brush = new LinearGradientBrush(tile, Color.FromArgb(255, 120, 222, 214), Color.FromArgb(255, 20, 150, 160), LinearGradientMode.Vertical);
+        g.FillPath(brush, shape);
+        // Three frames, each a little further up and to the left: windows behind windows.
+        using var frame = new Pen(Color.FromArgb(150, Color.White), side * 0.055f) { Alignment = PenAlignment.Inset };
+        using var front = new SolidBrush(Color.White);
+        float w = side * 0.52f, h = side * 0.38f, step = side * 0.085f;
+        float x = tile.X + side * 0.16f, y = tile.Y + side * 0.40f;
+        for (int i = 2; i >= 1; i--)
+        {
+            using var behind = Imaging.RoundedRect(new RectangleF(x + i * step, y - i * step, w, h), side * 0.08f);
+            g.FillPath(new SolidBrush(Color.FromArgb(105, Color.White)), behind);
+            g.DrawPath(frame, behind);
+        }
+        using var top = Imaging.RoundedRect(new RectangleF(x, y, w, h), side * 0.08f);
+        g.FillPath(front, top);
+        return master;
+    }
+
+    /// <summary>The entry behind which the running apps that do not fit wait. It is in no configuration: it cannot be removed.</summary>
+    private DockItem CreateOverflowEntry() => new()
+    {
+        Info = new ItemInfo { Target = OverflowTarget, Name = "更多运行中的应用", Key = OverflowTarget, IconSource = "" },
+        HasRealIcon = true,
+    };
+
     private const string MoreTarget = "dayoudock:more";
+    private const string OverflowTarget = "dayoudock:running";
+    private const int MinIconDip = 32;   // the dock shrinks its icons to this size at the most to show every app
 
     /// <summary>Rebuilds the ordered item list, the window geometry and, if the plate moved, the glass.</summary>
     private void RefreshLayout()
     {
-        var visible = new List<DockItem>(_pinned.Count + 1 + _runningItems.Count);
+        // Everything in order: the kept icons, the entry to the sheet, then the running apps behind the separator.
+        var visible = new List<DockItem>(_pinned.Count + 2 + _runningItems.Count);
         visible.AddRange(_pinned);
-        // The "more apps" icon closes the kept icons; the running ones come after the separator.
         if (_moreEntry is { } more) visible.Add(more);
-        _firstRunningIndex = -1;
-        if (_config.ShowRunningApps && _runningItems.Count > 0)
+        List<DockItem> running = RunningInOrder();
+
+        // Too much for the edge of the screen: the icons get smaller first, as on a Mac; what still does not fit
+        // even at the smallest size are running apps, and those used longest ago wait behind one more entry.
+        FitToScreen(visible.Count + running.Count, running.Count > 0);
+        string before = string.Join(", ", _folded.Select(i => i.Info.Name));
+        _folded.Clear();
+        _folded.AddRange(FoldThese(running, visible.Count));
+        string waiting = string.Join(", ", _folded.Select(i => i.Info.Name));
+        if (waiting != before)
         {
-            _firstRunningIndex = visible.Count;
-            visible.AddRange(_runningItems.Values.OrderBy(i => i.Order));
+            if (_folded.Count == 0) Log.Info("every running app fits again on the dock: the overflow entry is gone");
+            else Log.Info($"the dock is full even at {FitIconSize} px: {_folded.Count} running app(s) wait behind the overflow entry: {waiting}");
         }
+        running = running.Where(i => !_folded.Contains(i)).ToList();
+        _firstRunningIndex = running.Count > 0 ? visible.Count : -1;
+        visible.AddRange(running);
+        FitOverflowEntry();
+        if (_folded.Count > 0 && _overflowEntry is { } overflow) visible.Add(overflow);
         _visible = visible;
         _hoverIndex = -1;
 
@@ -513,7 +661,8 @@ internal sealed class DockApp : IDisposable
 
     private void SyncWindows()
     {
-        foreach (DockItem item in _visible) item.Windows.Clear();
+        // Every item's windows are collected afresh, folded ones too: an app behind the overflow entry closes as any other.
+        foreach (DockItem item in _pinned.Concat(_runningItems.Values)) item.Windows.Clear();
         var byKey = new Dictionary<string, DockItem>(_visible.Count, StringComparer.OrdinalIgnoreCase);
         foreach (DockItem item in _pinned) byKey[item.Key] = item;
 
@@ -539,7 +688,10 @@ internal sealed class DockApp : IDisposable
             _runningItems.Remove(gone);
             listChanged = true;
         }
-        if (listChanged) RefreshLayout();
+        // Which apps are folded also depends on when each was last in front, and that changes without the list changing.
+        int keptCount = _pinned.Count + (_moreEntry is null ? 0 : 1);
+        if (listChanged || !_folded.SequenceEqual(FoldThese(RunningInOrder(), keptCount))) RefreshLayout();
+        if (listChanged) _picker?.RefreshRunning();
 
         // Repaint only when what is drawn would differ: running lights and the minimized look.
         var signature = new StringBuilder(_visible.Count);
@@ -810,6 +962,18 @@ internal sealed class DockApp : IDisposable
             // is a notable amount of it: a collection is work, and most bursts leave nothing worth it.
             if (PrivateBytes() - _trimmedPrivate >= TrimGrowthBytes) Trim();
         }
+        else if (id == (int)TimerId.Tooltip)
+        {
+            // The pointer has rested on an icon long enough for its label (see ArmTooltipTimer); it may have left meanwhile.
+            Win32.KillTimer(hwnd, id);
+            if (_mouseInside && !_dragging && _hoverIndex >= 0) _pump.RequestFrame();
+        }
+        else if (id == (int)TimerId.Refit)
+        {
+            // The icons settled at a size other than the one their pictures were made for (see FitToScreen).
+            Win32.KillTimer(hwnd, id);
+            if (!_exitRequested) RefitSprites();
+        }
         else if (id >= (int)TimerId.LaunchBase)
         {
             Win32.KillTimer(hwnd, id);
@@ -869,7 +1033,7 @@ internal sealed class DockApp : IDisposable
         foreach (DockItem item in _pinned) RebuildSprites(item);
         foreach (DockItem item in _runningItems.Values) RebuildSprites(item);
         if (_moreEntry is { } more) RebuildSprites(more);
-        _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontLatin = null; _fontCjk = null;
+        _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontBadge?.Dispose(); _fontLatin = null; _fontCjk = null; _fontBadge = null;
         RefreshLayout();
         _desktop.Apply();   // the monitors moved, or there are more of them now
         _pump.RequestFrame();
@@ -932,11 +1096,15 @@ internal sealed class DockApp : IDisposable
         if (index >= 0 && index == _pressIndex)
         {
             DockItem item = _visible[index];
+            Log.Info($"click on '{item.Info.Name}'");
             bool shift = (Win32.GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (shift) Launch(item); else ActivateOrLaunch(item);
         }
+        else Log.Info($"click at {p.X},{p.Y} came to nothing: pressed on {Name(_pressIndex)}, released on {Name(index)}, window {_window.Bounds}");
         _pressIndex = -1;
     }
+
+    private string Name(int index) => index < 0 || index >= _visible.Count ? "no icon" : $"'{_visible[index].Info.Name}'";
 
     private void BeginDrag()
     {
@@ -944,8 +1112,9 @@ internal sealed class DockApp : IDisposable
         _dragRemove = false;
         _dropOnMore = false;
         _dragIndex = _pressIndex;
-        // The "more apps" icon stays where it is: it is the thing others are dropped on, not a thing to drag.
-        if (_dragIndex < 0 || _visible[_dragIndex] == _moreEntry) { _dragging = false; return; }
+        // The entries to the sheets stay where they are: there is nothing to drag, and the "more apps" one is what
+        // others are dropped on.
+        if (_dragIndex < 0 || _visible[_dragIndex] == _moreEntry || _visible[_dragIndex] == _overflowEntry) { _dragging = false; return; }
         Log.Info($"drag start '{_visible[_dragIndex].Info.Name}'");
         _hoverIndex = -1;
         UpdateMagnification();
@@ -1014,10 +1183,9 @@ internal sealed class DockApp : IDisposable
     private void ActivateOrLaunch(DockItem item)
     {
         if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
+        if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
         if (!item.HasWindows) { Launch(item); return; }
-        AppWindow? target = null;
-        foreach (AppWindow w in item.Windows) if (target is null || w.LastActive > target.LastActive) target = w;
-        if (target is null) return;
+        if (NewestWindow(item) is not { } target) return;
         bool isForeground = !target.Minimized && Win32.GetForegroundWindow() == target.Hwnd;
         if (!isForeground)
         {
@@ -1031,10 +1199,19 @@ internal sealed class DockApp : IDisposable
         StartBounce(item, 1);
     }
 
+    /// <summary>The window of the app that was in front last: the one a click switches to.</summary>
+    private static AppWindow? NewestWindow(DockItem item)
+    {
+        AppWindow? newest = null;
+        foreach (AppWindow window in item.Windows) if (newest is null || window.LastActive > newest.LastActive) newest = window;
+        return newest;
+    }
+
     /// <summary>Starts the app, with the dock's bounce. The "more apps" icon has nothing to start: it opens its sheet.</summary>
     private void Launch(DockItem item)
     {
         if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
+        if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
         bool ok = LaunchInfo(item.Info);
         StartBounce(item, ok ? 1 : 3);
         if (ok && !item.HasWindows)
@@ -1129,6 +1306,20 @@ internal sealed class DockApp : IDisposable
         bool more = Step(dt, now);
         Render();
         _pump.FrameHandled(more);
+        ArmTooltipTimer(now);
+    }
+
+    /// <summary>
+    /// The label of the icon under the pointer appears after a short rest. Moving the pointer brings the frames for it,
+    /// but a pointer that comes to a dead stop brings no more messages once the magnification has settled: a one-shot
+    /// timer, for what is left of the rest, then asks for the frames the label needs. Nothing is armed while nothing is hovered.
+    /// </summary>
+    private void ArmTooltipTimer(double now)
+    {
+        if (!_mouseInside || _dragging || _hoverIndex < 0 || _tooltipAlpha >= 1f || _slide >= 0.5f) return;
+        double left = TooltipDelay - (now - _hoverSince);
+        if (left <= 0) { _pump.RequestFrame(); return; }
+        Win32.SetTimer(_window.Handle, (nint)TimerId.Tooltip, (uint)Math.Ceiling(left * 1000) + 1, 0);
     }
 
     /// <summary>Advances all animations by <paramref name="dt"/>; returns true while anything is still moving.</summary>
@@ -1216,6 +1407,7 @@ internal sealed class DockApp : IDisposable
         }
 
         DrawRunningDots(g);
+        if (_folded.Count > 0 && _overflowEntry is { } overflow) DrawOverflowCount(g, ItemRect(overflow, now));
         if (_tooltipAlpha > 0.01f && _hoverIndex >= 0 && _hoverIndex < _visible.Count) DrawTooltip(g, _visible[_hoverIndex]);
 
         byte alpha = (byte)Math.Clamp(MathF.Round(255 * (1 - _slide * _slide)), 0, 255);
@@ -1253,6 +1445,43 @@ internal sealed class DockApp : IDisposable
         }
     }
 
+    /// <summary>
+    /// How many apps wait behind the overflow entry: a small blue disc with the number, at the corner of its icon
+    /// away from the screen edge. It does not take part in the magnification; it only follows its icon.
+    /// </summary>
+    private void DrawOverflowCount(Graphics g, RectangleF icon)
+    {
+        float size = Math.Min(_m.IconBase * 0.52f, DockMetrics.Px(_m.Dpi, 20));
+        float r = size / 2;
+        float cx = _config.Edge == DockEdge.Right ? icon.Left + r * 0.6f : icon.Right - r * 0.6f;
+        var disc = new RectangleF(cx - r, icon.Top - r * 0.2f, size, size);
+        using var fill = new SolidBrush(Color.FromArgb(236, 0, 120, 215));
+        g.FillEllipse(fill, disc);
+        using var ring = new Pen(Color.FromArgb(200, Color.White), Math.Max(1f, _m.Dpi)) { Alignment = PenAlignment.Inset };
+        g.DrawEllipse(ring, disc);
+        string count = _folded.Count > 99 ? "99+" : _folded.Count.ToString();
+        // Digits sit a little low in their line box: the box is moved up by a fraction of the disc.
+        var box = new RectangleF(disc.X, disc.Y - size * 0.05f, disc.Width, disc.Height);
+        using var text = new SolidBrush(Color.White);
+        g.DrawString(count, BadgeFont(size), text, box, _centered);
+    }
+
+    private Font? _fontBadge;
+    private float _fontBadgePx;
+
+    /// <summary>The bold digits of the overflow count, at the size of their disc.</summary>
+    private Font BadgeFont(float discPx)
+    {
+        if (_fontBadge is null || _fontBadgePx != discPx)
+        {
+            _fontBadge?.Dispose();
+            _fontBadgePx = discPx;
+            // GDI+ resolves points against 96 DPI: the pixel size is converted by hand.
+            _fontBadge = new Font("Segoe UI", discPx * 0.74f * 72f / 96f, FontStyle.Bold, GraphicsUnit.Point);
+        }
+        return _fontBadge;
+    }
+
     private Font FontFor(string text)
     {
         bool cjk = text.Any(c => c >= 0x2E80);
@@ -1267,7 +1496,7 @@ internal sealed class DockApp : IDisposable
 
     private void DrawTooltip(Graphics g, DockItem item)
     {
-        string text = item.Info.Name;
+        string text = item == _overflowEntry && _folded.Count > 0 ? $"另外 {_folded.Count} 个运行中的应用" : item.Info.Name;
         if (text.Length > 48) text = text[..45] + "…";
         Font font = FontFor(text);
         SizeF measured = g.MeasureString(text, font, new PointF(0, 0), _centered);
@@ -1343,7 +1572,7 @@ internal sealed class DockApp : IDisposable
     /// <summary>Stops keeping an app. It stays among the running apps while it runs.</summary>
     private void Unpin(DockItem item)
     {
-        if (item == _moreEntry) return;   // the entry to the sheet is not an app, and it is not going anywhere
+        if (item == _moreEntry || item == _overflowEntry) return;   // the entries to the sheets are not apps, and they are not going anywhere
         if (item.Pinned is not null)
         {
             _config.Pinned.Remove(item.Pinned);
@@ -1534,6 +1763,49 @@ internal sealed class DockApp : IDisposable
 
     internal bool IsRunning(string key) => key.Length > 0 && _runningItems.ContainsKey(key);
 
+    /// <summary>How many running apps wait behind the overflow entry.</summary>
+    internal int FoldedCount => _folded.Count;
+
+    /// <summary>Those apps for their sheet, each with a picture of its icon <paramref name="pictureSize"/> pixels wide that the sheet releases.</summary>
+    internal List<FoldedApp> FoldedApps(int pictureSize) =>
+        _folded.Select(i => new FoldedApp(new InstalledApp(i.Info.Name, i.Info.Target), i.Info, PictureOf(i, pictureSize))).ToList();
+
+    /// <summary>A picture of an item's icon, made from the dock's own sprites: the shell is not asked again.</summary>
+    private static Bitmap PictureOf(DockItem item, int size)
+    {
+        size = Math.Max(8, size);
+        if (item.Sprites.IsEmpty)
+        {
+            using Bitmap lettered = Placeholder(item.Info.Name);
+            return Imaging.Scale(lettered, size, size);
+        }
+        return Imaging.Scale(item.Sprites.Get(size, out _), size, size);
+    }
+
+    private DockItem? FoldedByTarget(string target) =>
+        _folded.FirstOrDefault(i => string.Equals(i.Info.Target, target, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Brings a running app that waits behind the overflow entry to the front. It is then the app used last, so it has
+    /// a place on the dock and the one used longest ago before it gives way, whether or not Windows lets it come to the front.
+    /// </summary>
+    internal void OpenFolded(string target)
+    {
+        if (FoldedByTarget(target) is not { } item || NewestWindow(item) is not { } window) return;
+        ActivateOrLaunch(item);
+        _running.NoteActivated(window.Hwnd);
+        SyncWindows();   // the app counts as used from here: which apps give way is settled now, not at the next window event
+    }
+
+    /// <summary>The menu of a running app behind the overflow entry, the same as on the dock, shown by its sheet.</summary>
+    internal void ShowFoldedItemMenu(nint owner, string target)
+    {
+        if (FoldedByTarget(target) is not { } item) return;
+        using var menu = new MenuBuilder();
+        AppendItemMenu(menu, item);
+        RunCommand(menu.ShowAtCursor(owner), item);
+    }
+
     /// <summary>
     /// Opens an app kept in the "more apps" sheet: it is switched to when it is running (its icon among the running
     /// apps bounces, as after a click there), and started otherwise.
@@ -1621,15 +1893,28 @@ internal sealed class DockApp : IDisposable
         int index = HitTest(client);
         if (index < 0) { ShowTrayMenuAtCursor(); return; }
         DockItem item = _visible[index];
-        using var menu = new MenuBuilder();
-        if (item == _moreEntry)
+        if (item == _moreEntry || item == _overflowEntry)
         {
-            menu.Item(Cmd.MoreOpen, "打开更多应用");
-            menu.Separator();
-            AppendSettings(menu);
-            RunCommand(menu.ShowAtCursor(_window.Handle), item);
+            // The entries to the sheets are not apps: each has a menu of one line, and the settings.
+            using var sheetMenu = new MenuBuilder();
+            if (item == _moreEntry) sheetMenu.Item(Cmd.MoreOpen, "打开更多应用");
+            else sheetMenu.Item(Cmd.OverflowOpen, "查看运行中的应用");
+            sheetMenu.Separator();
+            AppendSettings(sheetMenu);
+            RunCommand(sheetMenu.ShowAtCursor(_window.Handle), item);
             return;
         }
+        using var menu = new MenuBuilder();
+        AppendItemMenu(menu, item);
+        RunCommand(menu.ShowAtCursor(_window.Handle), item);
+    }
+
+    /// <summary>
+    /// The lines of the menu of one app, on the dock or waiting behind the overflow entry: switch to it, keep it, or
+    /// let it go. Whoever asks for them shows the menu (<see cref="ShowItemMenu"/>, <see cref="ShowFoldedItemMenu"/>).
+    /// </summary>
+    private void AppendItemMenu(MenuBuilder menu, DockItem item)
+    {
         menu.Item(Cmd.ItemOpen, item.HasWindows ? "切换到" : "打开");
         menu.Item(Cmd.ItemNew, "打开新窗口");
         if (item.HasWindows) menu.Item(Cmd.ItemCloseWindow, "关闭窗口");
@@ -1647,7 +1932,6 @@ internal sealed class DockApp : IDisposable
         if (File.Exists(item.Info.Target)) menu.Item(Cmd.ItemShowInFolder, "打开文件所在的位置");
         menu.Separator();
         AppendSettings(menu);
-        RunCommand(menu.ShowAtCursor(_window.Handle), item);
     }
 
     private void ShowTrayMenu(int x, int y)
@@ -1748,6 +2032,7 @@ internal sealed class DockApp : IDisposable
             case Cmd.ItemToMore when item is { Pinned: not null } && item != _moreEntry: Move(item.Pinned, AppGroup.More); break;
             case Cmd.ItemPinToMore when item is not null && item.Pinned is null: PinToMore(item); break;
             case Cmd.MoreOpen when item == _moreEntry: ShowPicker(SheetMode.More); break;
+            case Cmd.OverflowOpen when item == _overflowEntry: ShowPicker(SheetMode.Running); break;
             case Cmd.DesktopWallpaper: PickWallpaper(); break;
             case Cmd.DesktopFitFill: SetWallpaperFit(WallpaperFit.Fill); break;
             case Cmd.DesktopFitFit: SetWallpaperFit(WallpaperFit.Fit); break;
@@ -1842,11 +2127,39 @@ internal sealed class DockApp : IDisposable
         Log.Info($"snapshot written to {prefix}-composite.png");
     }
 
+    /// <summary>
+    /// For development pictures only: as many running apps as asked for that are not really there, with lettered
+    /// tiles, so that a crowded dock can be looked at without opening a dozen windows. They are gone at the next
+    /// window scan.
+    /// </summary>
+    public void AddExampleRunningApps(int count)
+    {
+        while (_iconQueue.Count > 0) LoadNextIcon();
+        _running.Scan();
+        SyncWindows();
+        // The apps that really run are the ones used last: the make-believe ones give way before them.
+        long stamp = 1_000_000;
+        foreach (DockItem item in _runningItems.Values)
+            foreach (AppWindow window in item.Windows) window.LastActive = stamp++;
+        for (int i = 0; i < count; i++)
+        {
+            string key = $"example:{i}";
+            var info = new ItemInfo { Target = key, Name = $"示例应用 {i + 1}", Key = key, IconSource = "" };
+            var item = new DockItem { Info = info, Order = _nextOrder++ };
+            // Used in turn, the first of them longest ago: that is the order in which they give way.
+            item.Windows.Add(new AppWindow(0, info.Name, key, 0) { LastActive = i + 1 });
+            _runningItems[key] = item;
+            PrepareSprites(item);
+        }
+        RefreshLayout();
+    }
+
     /// <summary>Off-screen preview for development: settles the hover animation and saves the composed surface.</summary>
-    public void Preview(string path, int hoverIndex)
+    public void Preview(string path, int hoverIndex, int extraRunning = 0)
     {
         while (_iconQueue.Count > 0) LoadNextIcon();   // an off-screen picture should show the finished dock
-        _running.Scan();
+        if (extraRunning > 0) AddExampleRunningApps(extraRunning);
+        else { _running.Scan(); SyncWindows(); RefreshLayout(); }
         _overlap = false;
         _peeking = false;
         _slide = _slideTarget = 0;
@@ -1870,11 +2183,13 @@ internal sealed class DockApp : IDisposable
         foreach (DockItem item in _pinned) item.Dispose();
         foreach (DockItem item in _more) item.Dispose();
         _moreEntry?.Dispose();
+        _overflowEntry?.Dispose();
         foreach (DockItem item in _runningItems.Values) item.Dispose();
         _desktop.Dispose();
         _glass?.Dispose();
         _wallpaperBlur?.Dispose();
         _fontLatin?.Dispose();
         _fontCjk?.Dispose();
+        _fontBadge?.Dispose();
     }
 }

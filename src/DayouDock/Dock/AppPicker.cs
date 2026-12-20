@@ -12,15 +12,22 @@ using DayouDock.Rendering;
 
 namespace DayouDock.Dock;
 
-/// <summary>What a sheet shows: every installed app, to keep them; or the apps kept in "more apps", to open them.</summary>
-internal enum SheetMode { Add, More }
+/// <summary>
+/// What a sheet shows: every installed app, to keep them; the apps kept in "more apps", to open them; or the running
+/// apps that wait behind the dock's overflow entry, to switch to one.
+/// </summary>
+internal enum SheetMode { Add, More, Running }
+
+/// <summary>A running app behind the overflow entry as its sheet gets it from the dock: what it is, and a picture of its icon that the sheet releases.</summary>
+internal sealed record FoldedApp(InstalledApp App, ItemInfo Info, Bitmap Picture);
 
 /// <summary>
 /// A sheet of app icons on frosted glass. Like the dock it is a layered window that never takes focus and draws only
 /// while something moves. In the adding mode it lists every installed app in the order of the Start menu: a click keeps
-/// the app on the dock, a right-click keeps it in the "more apps" sheet. In the other mode it lists those very apps,
-/// and a click opens one. The shell takes a moment to say what an app is and to draw its icon, so a thread of its own
-/// reads the entries—those in view first—and hands them over a few at a time; the sheet itself never waits for it.
+/// the app on the dock, a right-click keeps it in the "more apps" sheet. In the second mode it lists those very apps,
+/// and a click opens one. In the third it lists the running apps the dock had no room for, and a click switches to one.
+/// The shell takes a moment to say what an app is and to draw its icon, so a thread of its own reads the
+/// entries—those in view first—and hands them over a few at a time; the sheet itself never waits for it.
 /// Closed, it keeps what it learned about the apps (what they are, no pictures).
 /// </summary>
 internal sealed class AppPicker : IDisposable
@@ -80,7 +87,8 @@ internal sealed class AppPicker : IDisposable
     private readonly object _gate = new();
     private readonly Dictionary<string, Entry> _known = new(StringComparer.OrdinalIgnoreCase);   // by target
     private List<InstalledApp>? _catalog;      // installed apps from the last reading; read again when it grows old
-    private List<InstalledApp> _kept = new();  // what the "more apps" sheet lists; asked for at every opening
+    private List<InstalledApp> _kept = new();  // what the "more apps" and the running sheets list; asked for at every opening
+    private List<FoldedApp> _folded = new();   // the running sheet's apps with the pictures the dock made of their icons
     private long _catalogReadAt;
     private bool _listWanted, _iconsWanted, _reading;
     private int _focus;                        // first tile that will be in view: the reader starts there
@@ -140,21 +148,28 @@ internal sealed class AppPicker : IDisposable
         _lastFrame = -1;
 
         List<InstalledApp> kept = _dock.MoreApps();
-        Place(mode == SheetMode.More ? kept.Count : -1);
+        Place(mode == SheetMode.Add ? -1 : mode == SheetMode.More ? kept.Count : _dock.FoldedCount);
         _sheet?.Dispose();
         _sheet = _dock.BuildSheet(_window.Bounds, _sheetRect, Radius);
         EnsureFonts();
 
         _tiles.Clear();
+        DropFolded();   // pictures left from an earlier running sheet
         bool list = false;
         lock (_gate)
         {
-            _iconsWanted = true;
             _focus = 0;
+            // The running sheet shows what the dock already has, pictures included: the shell has nothing to say.
+            _iconsWanted = mode != SheetMode.Running;
             if (_mode == SheetMode.More)
             {
                 _kept = kept;
                 Fill(kept, freshList: false);
+            }
+            else if (_mode == SheetMode.Running)
+            {
+                _kept = TakeFolded();
+                Fill(_kept, freshList: false);
             }
             else
             {
@@ -172,7 +187,43 @@ internal sealed class AppPicker : IDisposable
         Log.Info($"app sheet: {Name(_mode)} opened above the dock at {_window.Bounds}");
     }
 
-    private static string Name(SheetMode mode) => mode == SheetMode.Add ? "the add-apps sheet" : "the more-apps sheet";
+    private static string Name(SheetMode mode) => mode switch
+    {
+        SheetMode.Add => "the add-apps sheet",
+        SheetMode.More => "the more-apps sheet",
+        _ => "the running-apps sheet",
+    };
+
+    /// <summary>
+    /// The running apps behind the overflow entry changed while their sheet is up (one closed, one was kept on the
+    /// dock, another gave way): the sheet lists what waits now, and closes when nothing does any more.
+    /// </summary>
+    public void RefreshRunning()
+    {
+        if (!_open || _closing || _mode != SheetMode.Running) return;
+        if (_dock.FoldedCount == 0) { Close(); return; }
+        _kept = TakeFolded();
+        Fill(_kept, freshList: false);
+        _hover = -1;
+        _scrollTarget = Math.Clamp(_scrollTarget, 0, MaxScroll);
+        Render();
+        _pump.RequestFrame();
+    }
+
+    /// <summary>Takes the waiting apps and their pictures from the dock; the pictures of the list before are released.</summary>
+    private List<InstalledApp> TakeFolded()
+    {
+        DropFolded();
+        _folded = _dock.FoldedApps((int)MathF.Round(_iconSize));
+        return _folded.Select(app => app.App).ToList();
+    }
+
+    /// <summary>The pictures of the waiting apps belong to this sheet alone: they go when the list does.</summary>
+    private void DropFolded()
+    {
+        foreach (FoldedApp app in _folded) app.Picture.Dispose();
+        _folded = new();
+    }
 
     /// <summary>Fades the sheet out and releases what it was holding.</summary>
     public void Close()
@@ -193,6 +244,7 @@ internal sealed class AppPicker : IDisposable
         _open = false;
         _closing = false;
         _tiles.Clear();
+        DropFolded();
         // The pictures go right away; what the apps are stays for the next opening.
         lock (_gate)
             foreach (Entry entry in _known.Values) { entry.Icon?.Dispose(); entry.Icon = null; }
@@ -215,6 +267,7 @@ internal sealed class AppPicker : IDisposable
         _pump.Dispose();
         _window.Dispose();
         _tiles.Clear();
+        DropFolded();
         lock (_gate)
         {
             foreach (Entry entry in _known.Values) entry.Icon?.Dispose();
@@ -239,8 +292,8 @@ internal sealed class AppPicker : IDisposable
         _reader.Start();
     }
 
-    /// <summary>What the sheet lists right now: the apps it keeps, or every installed app.</summary>
-    private List<InstalledApp>? ListingNoLock => _mode == SheetMode.More ? _kept : _catalog;
+    /// <summary>What the sheet lists right now: every installed app, or what the dock keeps for it.</summary>
+    private List<InstalledApp>? ListingNoLock => _mode == SheetMode.Add ? _catalog : _kept;
 
     /// <summary>The entry to read next: the first unread one, counting from the tile in view. Null when there is none.</summary>
     private InstalledApp? NextToReadNoLock(int count)
@@ -389,7 +442,7 @@ internal sealed class AppPicker : IDisposable
     private void OnIcons(nint payload)
     {
         List<string> targets = Take<List<string>>(payload);
-        if (!_open) return;   // closed meanwhile: what was read is kept for the next opening
+        if (!_open || _mode == SheetMode.Running) return;   // closed meanwhile, or a reading left over from the sheet before
         bool removed = false;
         foreach (string target in targets)
         {
@@ -421,9 +474,19 @@ internal sealed class AppPicker : IDisposable
             var tiles = new List<Tile>(apps.Count);
             foreach (InstalledApp app in apps)
             {
-                if (!_known.TryGetValue(app.Target, out Entry? entry)) _known[app.Target] = entry = new Entry();
-                // What the dock already knows about an app it keeps is used as it is: no need to ask the shell again.
-                if (_mode == SheetMode.More) entry.Info ??= _dock.InfoFor(app.Target);
+                Entry entry;
+                if (_mode == SheetMode.Running)
+                {
+                    // What the dock handed over is used as it is, picture included; it is not this sheet's to keep for later.
+                    FoldedApp folded = _folded.First(f => string.Equals(f.App.Target, app.Target, StringComparison.OrdinalIgnoreCase));
+                    entry = new Entry { Info = folded.Info, Icon = folded.Picture };
+                }
+                else
+                {
+                    if (!_known.TryGetValue(app.Target, out entry!)) _known[app.Target] = entry = new Entry();
+                    // What the dock already knows about an app it keeps is used as it is: no need to ask the shell again.
+                    if (_mode == SheetMode.More) entry.Info ??= _dock.InfoFor(app.Target);
+                }
                 var tile = new Tile(app, entry);
                 Mark(tile);
                 if (!entry.Failed) tiles.Add(tile);
@@ -644,7 +707,7 @@ internal sealed class AppPicker : IDisposable
         return false;
     }
 
-    /// <summary>Right-click on a tile: keep the app in the sheet (adding mode), or offer to move or remove it (other mode).</summary>
+    /// <summary>Right-click on a tile: keep the app in the sheet (adding mode), offer to move or remove it (more apps), or open its menu as on the dock (running apps).</summary>
     private bool OnRightClick(Point p)
     {
         int index = HitTest(p);
@@ -660,14 +723,19 @@ internal sealed class AppPicker : IDisposable
             return true;
         }
 
-        // The menu of a kept app. While it is up the pointer may well leave the sheet, which must not close under it.
+        // The menu of an app. While it is up the pointer may well leave the sheet, which must not close under it.
         _menuOpen = true;
         Win32.KillTimer(_window.Handle, (nint)TimerId.Close);
-        try { _dock.ShowMoreItemMenu(_window.Handle, tile.App.Target); }
+        try
+        {
+            if (_mode == SheetMode.Running) _dock.ShowFoldedItemMenu(_window.Handle, tile.App.Target);
+            else _dock.ShowMoreItemMenu(_window.Handle, tile.App.Target);
+        }
         finally { _menuOpen = false; }
         if (!_open || _closing) return true;
-        // The app may have moved to the dock or been dropped: take the list from the dock again.
-        lock (_gate) { _kept = _dock.MoreApps(); Fill(_kept, freshList: false); }
+        // The app may have moved to the dock or been dropped: take the list from the dock again. (The running sheet
+        // is told by the dock itself whenever its apps change.)
+        if (_mode == SheetMode.More) { lock (_gate) { _kept = _dock.MoreApps(); Fill(_kept, freshList: false); } }
         _hover = -1;
         Render();
         _pump.RequestFrame();
@@ -688,6 +756,13 @@ internal sealed class AppPicker : IDisposable
             Log.Info($"app sheet: opening '{tile.App.Name}'");
             Pop(index);
             _dock.OpenFromMore(tile.App.Target);
+            Close();
+            return;
+        }
+        if (_mode == SheetMode.Running)
+        {
+            Log.Info($"app sheet: switching to '{tile.App.Name}'");
+            _dock.OpenFolded(tile.App.Target);
             Close();
             return;
         }
@@ -743,15 +818,24 @@ internal sealed class AppPicker : IDisposable
         using (var titleBrush = new SolidBrush(text))
         {
             var titleBox = new RectangleF(_sheetRect.Left + SidePad * _dpi, _sheetRect.Top, _sheetRect.Width * 0.5f, HeaderH * _dpi);
-            g.DrawString(adding ? "添加应用" : "更多应用", _titleFont!, titleBrush, titleBox, _plain);
+            g.DrawString(_mode switch
+            {
+                SheetMode.Add => "添加应用",
+                SheetMode.More => "更多应用",
+                _ => "运行中的应用",
+            }, _titleFont!, titleBrush, titleBox, _plain);
         }
         using (var hintBrush = new SolidBrush(faint))
         {
             var hintBox = new RectangleF(_sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f, _sheetRect.Top,
                 _closeButton.Left - 16 * _dpi - (_sheetRect.Left + SidePad * _dpi + _sheetRect.Width * 0.34f), HeaderH * _dpi);
             using var rightAligned = new StringFormat(_plain) { Alignment = StringAlignment.Far };
-            g.DrawString(adding ? "点击放到程序坞 · 右键放到更多应用 · 鼠标移开或点 ✕ 关闭" : "点击打开 · 右键管理 · 鼠标移开或点 ✕ 关闭",
-                _hintFont!, hintBrush, hintBox, rightAligned);
+            g.DrawString(_mode switch
+            {
+                SheetMode.Add => "点击放到程序坞 · 右键放到更多应用 · 鼠标移开或点 ✕ 关闭",
+                SheetMode.More => "点击打开 · 右键管理 · 鼠标移开或点 ✕ 关闭",
+                _ => "程序坞放不下的运行中的应用 · 点击切换到 · 右键更多",
+            }, _hintFont!, hintBrush, hintBox, rightAligned);
         }
         if (_hover == CloseButtonHover)
         {
@@ -770,9 +854,12 @@ internal sealed class AppPicker : IDisposable
         {
             using var brush = new SolidBrush(faint);
             var box = new RectangleF(_sheetRect.Left, _gridTop, _sheetRect.Width, _viewportH);
-            g.DrawString(adding
-                ? _listing ? "正在读取应用列表…" : "没有读到应用列表。可以用右键菜单里的「添加文件或快捷方式…」手动选择。"
-                : "还没有放到“更多应用”的应用。\n右键程序坞 → “添加应用…”，在面板里对应用点右键，就会放到这里。", _noteFont!, brush, box, _note);
+            g.DrawString(_mode switch
+            {
+                SheetMode.Add => _listing ? "正在读取应用列表…" : "没有读到应用列表。可以用右键菜单里的「添加文件或快捷方式…」手动选择。",
+                SheetMode.More => "还没有放到“更多应用”的应用。\n右键程序坞 → “添加应用…”，在面板里对应用点右键，就会放到这里。",
+                _ => "没有在等待的应用。",
+            }, _noteFont!, brush, box, _note);
         }
         else
         {
@@ -944,10 +1031,12 @@ internal sealed class AppPicker : IDisposable
         lock (_gate)
         {
             if (_mode == SheetMode.More) _kept = _dock.MoreApps();
-            else if (_catalog is null) _catalog = InstalledApps.Enumerate();
+            else if (_mode == SheetMode.Add && _catalog is null) _catalog = InstalledApps.Enumerate();
             _catalogReadAt = Environment.TickCount64;
         }
-        Place(_mode == SheetMode.More ? _kept.Count : -1);
+        Place(_mode == SheetMode.Add ? -1 : _mode == SheetMode.More ? _kept.Count : _dock.FoldedCount);
+        // The pictures of the running apps are made at the size just laid out.
+        if (_mode == SheetMode.Running) _kept = TakeFolded();
         _sheet?.Dispose();
         _sheet = _dock.BuildSheet(_window.Bounds, _sheetRect, Radius);
         EnsureFonts();
@@ -968,6 +1057,7 @@ internal sealed class AppPicker : IDisposable
             $"scroll {_scroll:F0}/{MaxScroll:F0}, {_columns} columns, {Rows} rows, read in {_clock.ElapsedMilliseconds} ms");
         _open = false;
         _tiles.Clear();
+        DropFolded();
         lock (_gate)
             foreach (Entry entry in _known.Values) { entry.Icon?.Dispose(); entry.Icon = null; }
     }

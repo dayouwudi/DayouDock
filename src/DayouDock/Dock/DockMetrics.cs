@@ -25,6 +25,20 @@ internal sealed class DockMetrics
 
     public int SeparatorExtra => Gap + 1;   // a separator adds one gap and one line on top of the normal gap
 
+    // The measurements that do not depend on the icon size, in DIPs.
+    public const float GapDip = 11, PlateSidePadDip = 22, ShadowMarginDip = 20;
+
+    /// <summary>DIPs to pixels, rounded, never below one pixel.</summary>
+    public static int Px(float dpi, float dip) => Math.Max(1, (int)MathF.Round(dip * dpi));
+
+    /// <summary>Length of the plate along the dock when it holds <paramref name="items"/> icons of <paramref name="iconSizeDip"/> DIPs.</summary>
+    public static float PlateLength(float dpi, int iconSizeDip, int items, bool separator)
+    {
+        int n = Math.Max(1, items);
+        int length = n * Px(dpi, iconSizeDip) + Math.Max(0, n - 1) * Px(dpi, GapDip) + (separator ? Px(dpi, GapDip) + 1 : 0);
+        return length + 2 * Px(dpi, PlateSidePadDip);
+    }
+
     public static DockMetrics Create(float dpi, int iconSizeDip, double magnification, bool vertical)
     {
         int Px(float dip) => Math.Max(1, (int)MathF.Round(dip * dpi));
@@ -37,12 +51,12 @@ internal sealed class DockMetrics
             Vertical = vertical,
             IconBase = iconBase,
             IconMax = iconMax,
-            Gap = Px(11),
+            Gap = Px(GapDip),
             PlatePad = platePad,
-            PlateSidePad = Px(22),
+            PlateSidePad = Px(PlateSidePadDip),
             PlateHeight = iconBase + 2 * platePad,
             PlateRadius = Px(22),
-            ShadowMargin = Px(20),
+            ShadowMargin = Px(ShadowMarginDip),
             TooltipHeight = Px(26),
             TooltipGap = Px(6),
             // A magnified icon rises above the plate by its growth over the rest size, minus the plate's padding.

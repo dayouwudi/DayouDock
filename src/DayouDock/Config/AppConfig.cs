@@ -56,45 +56,156 @@ public sealed partial class AppConfig
     public bool HideTaskbar { get; set; } = true;
 
     public static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DayouDock");
-    public static string ConfigPath => Path.Combine(DataDirectory, "config.json");
-    public static string LogPath => Path.Combine(DataDirectory, "log.txt");
+
+    /// <summary>
+    /// Where the configuration is read from and written to: the user's, unless a test points the dock at one of its
+    /// own through the environment, so that no test ever touches what the user set up.
+    /// </summary>
+    public static string ConfigPath => TestFile("config.json") ?? Path.Combine(DataDirectory, "config.json");
+
+    /// <summary>What the configuration was before the last time it was saved (see <see cref="Save"/>).</summary>
+    public static string ConfigBackupPath => Path.Combine(Path.GetDirectoryName(ConfigPath)!, "config.backup.json");
+
+    /// <summary>The log goes next to the configuration a test uses, so that a test may clear it without clearing the user's.</summary>
+    public static string LogPath => TestFile("log.txt") ?? Path.Combine(DataDirectory, "log.txt");
+
+    private static string? TestFile(string name) =>
+        Environment.GetEnvironmentVariable("GLASSDOCK_TEST_CONFIG_DIR") is { Length: > 0 } directory ? Path.Combine(Path.GetFullPath(directory), name) : null;
 
     /// <summary>Source-generated (de)serialization: no reflection, so trimming the executable stays safe.</summary>
     [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
     [JsonSerializable(typeof(AppConfig))]
     internal sealed partial class AppJsonContext : JsonSerializerContext;
 
-    /// <summary>Loads the config, or returns a fresh one when it is missing or unreadable (never throws).</summary>
+    /// <summary>
+    /// Loads the config, or returns a fresh one when there is none that can be read (never throws). A configuration
+    /// that went missing or cannot be read any more is taken from what it was before it was last saved (see
+    /// <see cref="Save"/>), so that whatever happened to the file, what the user set up is not lost.
+    /// </summary>
     public static AppConfig Load()
     {
-        try
+        if (Read(ConfigPath) is { } config) return config;
+        if (Read(ConfigBackupPath) is { } restored)
         {
-            if (File.Exists(ConfigPath))
-            {
-                var config = JsonSerializer.Deserialize(File.ReadAllText(ConfigPath), AppJsonContext.Default.AppConfig);
-                if (config is not null) return config;
-            }
-        }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
-        {
-            Log.Error($"config could not be read, using defaults: {ex.Message}");
+            Log.Warn($"the configuration could not be read, using what it was before it was last saved ({ConfigBackupPath})");
+            // Back where it belongs, so that what is saved from now on starts from it. The backup itself stays as it is.
+            try { File.Copy(ConfigBackupPath, ConfigPath, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Warn($"the configuration could not be put back: {ex.Message}"); }
+            return restored;
         }
         return new AppConfig();
     }
 
-    /// <summary>Writes atomically (temp file + replace) so a crash can never leave a half-written config.</summary>
+    /// <summary>The configuration in a file: null when there is none, or when it cannot be read or understood.</summary>
+    private static AppConfig? Read(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) return JsonSerializer.Deserialize(File.ReadAllText(path), AppJsonContext.Default.AppConfig);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            Log.Error($"config could not be read ({path}): {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Writes atomically (temp file + replace) so a crash can never leave a half-written config, and keeps what the
+    /// file was before as a backup (see <see cref="Load"/>): only when it changed, and only when what was there could
+    /// be read, so that a save never replaces a good backup with a broken file.
+    /// </summary>
     public void Save()
     {
         try
         {
-            Directory.CreateDirectory(DataDirectory);
+            Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
+            string json = JsonSerializer.Serialize(this, AppJsonContext.Default.AppConfig);
+            string? before = ReadText(ConfigPath);
+            if (before is not null && Parse(before) is { } previous && Parse(json) is { } next && !JsonElement.DeepEquals(previous, next))
+            {
+                string backupTmp = ConfigBackupPath + ".tmp";
+                File.WriteAllText(backupTmp, before);
+                File.Move(backupTmp, ConfigBackupPath, overwrite: true);
+            }
             string tmp = ConfigPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(this, AppJsonContext.Default.AppConfig));
+            File.WriteAllText(tmp, json);
             File.Move(tmp, ConfigPath, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Log.Error($"config could not be saved: {ex.Message}");
         }
+    }
+
+    private static string? ReadText(string path)
+    {
+        try { return File.Exists(path) ? File.ReadAllText(path) : null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"config could not be read before saving ({path}): {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The text as JSON, whatever its layout (indented or not, escaped or not); null when it is not JSON.</summary>
+    private static JsonElement? Parse(string text)
+    {
+        try { return JsonDocument.Parse(text).RootElement.Clone(); }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>
+    /// Development aid (<c>--config-selftest &lt;folder&gt;</c>): saving, the keeping of what the configuration was
+    /// before, and the recovery from it, tried in an empty folder of the test's own. What came out is written to
+    /// "selftest.txt" there. Nothing of the user's is touched.
+    /// </summary>
+    public static int SelfTest(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        Environment.SetEnvironmentVariable("GLASSDOCK_TEST_CONFIG_DIR", directory);
+        var lines = new List<string>();
+        int failed = 0;
+        void Check(string what, bool ok)
+        {
+            lines.Add($"{(ok ? "ok   " : "FAIL ")}{what}");
+            if (!ok) failed++;
+        }
+        try
+        {
+            File.Delete(ConfigPath);
+            File.Delete(ConfigBackupPath);
+            var config = new AppConfig { FirstRunDone = true };
+            config.Pinned.Add(new PinnedItem { Target = "one" });
+            config.Save();
+            Check("a first save writes the configuration, and no file from before yet", Read(ConfigPath) is { Pinned.Count: 1 } && !File.Exists(ConfigBackupPath));
+            config.Pinned.Add(new PinnedItem { Target = "two" });
+            config.Save();
+            Check("a change is saved, and what the configuration was before is kept beside it", Read(ConfigPath) is { Pinned.Count: 2 } && Read(ConfigBackupPath) is { Pinned.Count: 1 });
+            config.Save();
+            Check("saving the same again leaves the file from before what it was", Read(ConfigBackupPath) is { Pinned.Count: 1 });
+            File.WriteAllText(ConfigPath, "");
+            Check("a configuration that cannot be read (an empty file) is taken from what it was before, and put back where it belongs",
+                Load() is { Pinned.Count: 1 } && Read(ConfigPath) is { Pinned.Count: 1 } && Read(ConfigBackupPath) is { Pinned.Count: 1 });
+            AppConfig again = Load()!;
+            again.Pinned.Add(new PinnedItem { Target = "two" });
+            again.Save();
+            Check("a change after that keeps the whole configuration that was put back, never the broken file", Read(ConfigBackupPath) is { Pinned.Count: 1 });
+            File.Delete(ConfigPath);
+            // What was kept is one change behind: the last change is what a lost file costs, nothing more.
+            Check("a configuration that is gone is taken from what it was before (one change behind at the most), and put back",
+                Load() is { Pinned.Count: 1 } && Read(ConfigPath) is { Pinned.Count: 1 });
+            File.Delete(ConfigBackupPath);
+            File.Delete(ConfigPath);
+            Check("with neither file there is a fresh one, as on a first run", Load() is { Pinned.Count: 0, FirstRunDone: false });
+        }
+        catch (Exception ex)
+        {
+            lines.Add($"FAIL {ex.GetType().Name}: {ex.Message}");
+            failed++;
+        }
+        lines.Add(failed == 0 ? "selftest: every step as it must be" : $"selftest: {failed} step(s) not as they must be");
+        try { File.WriteAllLines(Path.Combine(directory, "selftest.txt"), lines); } catch { /* a development aid */ }
+        return failed == 0 ? 0 : 1;
     }
 }

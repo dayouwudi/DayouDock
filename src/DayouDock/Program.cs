@@ -99,18 +99,32 @@ internal static class Program
             Console.WriteLine($"icon written to {args[1]}, preview to {args[2]}");
             return 0;
         }
-        if (args.Length > 1 && (args[0] == "--preview" || args[0] == "--picker-preview" || args[0] == "--more-preview"))
+        if (args.Length > 1 && args[0] == "--config-selftest")
+        {
+            // Development aid: the saving of the configuration, its backup and the recovery from it, tried in a folder
+            // of their own. No window, no message loop: it runs beside a dock that is already running.
+            return AppConfig.SelfTest(args[1]);
+        }
+        if (args.Length > 1 && (args[0] == "--preview" || args[0] == "--picker-preview" || args[0] == "--more-preview" || args[0] == "--running-preview"))
         {
             // Development aid: build everything off-screen, save a picture, exit. Does not need a visible desktop, and
             // runs beside a dock that is already running (it never enters the message loop).
+            // "--preview <prefix> [hovered icon] [running apps to add]": the third value puts as many make-believe
+            // running apps on the dock as asked for, to see it shrink and fold without opening them.
             Log.Init(AppConfig.LogPath);
             var previewConfig = AppConfig.Load();
             int value = args.Length > 2 && int.TryParse(args[2], out int parsed) ? parsed : -1;
+            int extra = args.Length > 3 && int.TryParse(args[3], out int added) ? added : 0;
             using (var preview = new DockApp(previewConfig, showWelcome: false))
             {
                 preview.Start();
-                if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value);
-                else preview.PreviewPicker(args[1], Math.Max(0, value), args[0] == "--more-preview" ? SheetMode.More : SheetMode.Add);
+                if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value, extra);
+                else
+                {
+                    if (extra > 0) preview.AddExampleRunningApps(extra);
+                    preview.PreviewPicker(args[1], Math.Max(0, value),
+                        args[0] == "--more-preview" ? SheetMode.More : args[0] == "--running-preview" ? SheetMode.Running : SheetMode.Add);
+                }
             }
             return 0;
         }

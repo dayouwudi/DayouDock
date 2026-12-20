@@ -13,11 +13,14 @@ internal sealed class SpriteCache : IDisposable
     public const int Step = 4;
 
     private readonly Dictionary<int, Bitmap> _sprites = new();
+    private int _minSize, _maxSize;           // what the pictures were made for
 
     /// <summary>Consumes <paramref name="master"/>: renders every bucket, then releases the master.</summary>
     public void Build(Bitmap master, int minSize, int maxSize)
     {
         Clear();
+        _minSize = minSize;
+        _maxSize = maxSize;
         // Halve the master once and resample the small buckets from that. It holds exactly the detail they can show,
         // whereas resampling the 256px image for each of the dozen buckets costs four times as much.
         using Bitmap? half = master.Width >= 4 && master.Height >= 4 ? Imaging.Halve(master) : null;
@@ -33,6 +36,9 @@ internal sealed class SpriteCache : IDisposable
     }
 
     public bool IsEmpty => _sprites.Count == 0;
+
+    /// <summary>True when the pictures were made for exactly these sizes; false when there are none.</summary>
+    public bool SizedFor(int minSize, int maxSize) => _sprites.Count > 0 && _minSize == minSize && _maxSize == maxSize;
 
     /// <summary>Sprite at or just below <paramref name="size"/>; <paramref name="spriteSize"/> receives its exact width.</summary>
     public Bitmap Get(int size, out int spriteSize)
@@ -53,6 +59,7 @@ internal sealed class SpriteCache : IDisposable
     {
         foreach (var bitmap in _sprites.Values) bitmap.Dispose();
         _sprites.Clear();
+        _minSize = _maxSize = 0;
     }
 
     public void Dispose() => Clear();

@@ -1,7 +1,8 @@
 # Interaction test for the "add apps" sheet, on the published build. Drives the sheet with synthetic mouse messages,
-# takes pictures of it, checks that pinning lands in config.json, then puts the user's config back.
+# takes pictures of it, and checks that pinning lands in the configuration. The dock runs with a configuration of the
+# test's own; the user's is never touched (see test-config.ps1).
 # The sheet really appears on screen for a few seconds; no real mouse or keyboard input is injected.
-param([int]$SettleMs = 3500, [string]$Exe = '')
+param([int]$SettleMs = 3500, [string]$Exe = '', [switch]$Always)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -9,9 +10,10 @@ if (-not $Exe) { $Exe = if (Test-Path "$root\dist\DayouDock.exe") { "$root\dist\
 $out = "$PSScriptRoot\out"
 [void][IO.Directory]::CreateDirectory($out)
 Get-ChildItem $out -Filter 'p[0-9]-*.png' -ErrorAction SilentlyContinue | Remove-Item
-$dataDir = Join-Path $env:LOCALAPPDATA 'DayouDock'
-$config = Join-Path $dataDir 'config.json'
-$log = Join-Path $dataDir 'log.txt'
+. "$PSScriptRoot\test-config.ps1"
+Assert-UserAway -Always:$Always
+# Nothing kept yet, and not a first run (which would show the welcome balloon): the test keeps the first app itself.
+'{"Version":1,"ShowMode":"Always","IconSize":64,"Magnification":1.6,"FirstRunDone":true,"Pinned":[]}' | Set-Content -Encoding UTF8 $config
 
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
@@ -36,9 +38,6 @@ function Get-Pinned { param([string]$Path)
 
 Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
-$backup = $null
-if (Test-Path $config) { $backup = [IO.File]::ReadAllText($config) }
-if (Test-Path $log) { Remove-Item $log }
 
 try {
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -92,6 +91,5 @@ try {
     Get-Content $log | Select-String -Pattern 'app sheet|ERROR|WARN' | ForEach-Object { $_.Line } | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) }
 }
 finally {
-    Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
-    if ($null -ne $backup) { [IO.File]::WriteAllText($config, $backup) } elseif (Test-Path $config) { Remove-Item $config }
+    Restore-UserDock
 }

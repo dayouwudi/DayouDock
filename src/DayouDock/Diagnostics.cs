@@ -40,7 +40,8 @@ internal static class Diagnostics
 
     /// <summary>
     /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the add-apps sheet)
-    /// more (open the more-apps sheet)  zorder (print the visible top-level windows, front first).
+    /// more (open the more-apps sheet)  running (open the sheet of the running apps behind the overflow entry)
+    /// zorder (print the visible top-level windows, front first).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
     /// Coordinates are window pixels unless said otherwise.
@@ -76,6 +77,7 @@ internal static class Diagnostics
             }
             if (verb == "picker") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, 0, 0); continue; }
             if (verb == "more") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.More, 0); continue; }
+            if (verb == "running") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.Running, 0); continue; }
             if (verb == "psnap")
             {
                 // Picture of the sheet, taken before the next action runs (so the sequence is not split by process start-up).

@@ -1,7 +1,8 @@
-# Interaction test for the "more apps" entry and its sheet, on the published build. Swaps in a small known config,
-# drives the dock and the sheets with synthetic mouse and key messages, checks config.json after each step, takes
-# pictures, and puts the user's config back. The Notepad the test starts is closed again (only that process).
-param([string]$Exe = '')
+# Interaction test for the "more apps" entry and its sheet, on the published build. Starts the dock with a small known
+# configuration of the test's own, drives the dock and the sheets with synthetic mouse and key messages, checks that
+# configuration after each step and takes pictures. The user's own configuration is never touched (see test-config.ps1).
+# The Notepad the test starts is closed again (only that process).
+param([string]$Exe = '', [switch]$Always)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -9,9 +10,8 @@ if (-not $Exe) { $Exe = if (Test-Path "$root\dist\DayouDock.exe") { "$root\dist\
 $out = "$PSScriptRoot\out"
 [void][IO.Directory]::CreateDirectory($out)
 Get-ChildItem $out -Filter 'm[0-9]-*.png' -ErrorAction SilentlyContinue | Remove-Item
-$dataDir = Join-Path $env:LOCALAPPDATA 'GlassDock'.Replace('GlassDock', 'DayouDock')
-$config = Join-Path $dataDir 'config.json'
-$log = Join-Path $dataDir 'log.txt'
+. "$PSScriptRoot\test-config.ps1"
+Assert-UserAway -Always:$Always
 
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices;
@@ -56,8 +56,6 @@ function Close-NewNotepads($before) {
     "notepad started by the test: $($fresh.Count) process(es), closed again"
 }
 
-$backup = $null
-if (Test-Path $config) { $backup = [IO.File]::ReadAllText($config) }
 try {
     # Explorer and Calculator on the dock; Notepad and Settings in "more apps"; running apps not shown.
     '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":64,"Magnification":1.6,"ShowRunningApps":false,"FirstRunDone":true,"Pinned":[' +
@@ -121,6 +119,5 @@ try {
     Get-Content $log -Tail 45 | ForEach-Object { $_.Substring(0, [Math]::Min(170, $_.Length)) }
 }
 finally {
-    Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
-    if ($null -ne $backup) { [IO.File]::WriteAllText($config, $backup) } elseif (Test-Path $config) { Remove-Item $config }
+    Restore-UserDock
 }
