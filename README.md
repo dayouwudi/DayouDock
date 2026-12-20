@@ -50,15 +50,58 @@ Windows 上的 macOS 风格桌面：玻璃程序坞、自己的桌面。为"挂�
 
 ## 下载
 
-见 [Releases](../../releases)。`DayouDock.exe` 为单文件，Windows 10/11 x64 直接双击运行，**无需安装任何运行时**。
+`DayouDock.exe` 是单个文件，Windows 10 / 11 x64 双击就能用，**不用安装，也不用装任何运行时**。拿到它的办法有三个：
+
+- GitHub 的 [Releases](../../releases) 页面。目前还没有发过版本；发一个只要几分钟，见下面“发布一个版本”
+- 从别的电脑拷过来（U 盘、网盘都行）：就是构建出来的那一个 `dist\DayouDock.exe`，它不依赖别的文件
+- 自己构建，见下
 
 ## 自行构建
 
-安装 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) 后：
+2026-12-20 在一个干净的目录里照下面从头走过一遍，全部通过：克隆 4 秒，下载并安装 SDK 约 5 分钟（约 300 MB），第一次发布 1 分多钟。需要 Windows 10 / 11 x64，不需要管理员权限。
 
+在 PowerShell 里依次执行。仓库是公开的，读取不用登录：
+
+```powershell
+git clone https://github.com/dayouwudi/DayouDock.git
+cd DayouDock
+
+# 1. 装 .NET 10 SDK：装在当前用户的目录（%USERPROFILE%\.dotnet）里，不改 PATH
+New-Item -ItemType Directory -Force .downloads\dotnet-install | Out-Null
+curl.exe -L -o .downloads\dotnet-install\dotnet-install.ps1 https://dot.net/v1/dotnet-install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-dotnet.ps1
+
+# 2. 打包成 dist\DayouDock.exe
+& "$env:USERPROFILE\.dotnet\dotnet.exe" publish src\DayouDock\DayouDock.csproj -c Release -o dist
+
+# 3. 运行
+.\dist\DayouDock.exe
 ```
-dotnet publish src/DayouDock/DayouDock.csproj -c Release -o dist
-```
+
+要知道的几件事：
+
+- 电脑上已经装过 .NET 10 SDK（`dotnet --version` 显示 10.0.xxx）的话，跳过第 1 步，第 2 步直接写 `dotnet publish …`
+- 第 2 步会打出四行 `warning`（CS8618、CS8619、IL2026、IL2104），是已知的，不影响结果
+- 发布前先退出正在运行的 DayouDock（托盘图标右键 → 退出），否则 `dist\DayouDock.exe` 被占用，发布会失败
+- 用 Git Bash 的话，`tools\dn.sh` 是第 2 步的包装：`bash tools/dn.sh publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist`
+- 这台电脑不能访问 GitHub 或 nuget.org 时（有的公司网络是这样），这套步骤走不通，用上面另外两个办法拿 exe
+- `dist\` 不进仓库，`git clone` 拿到的只有源码
+
+### 发布一个版本
+
+1. 改 `src\DayouDock\DayouDock.csproj` 里的 `<Version>`，提交
+2. 重新发布，把 `dist\DayouDock.exe` 真的启动一遍
+3. 在 GitHub 仓库页面的 Releases 里建一个新版本：标签写 `v` 加版本号（如 `v0.1.0`），把 `dist\DayouDock.exe` 作为附件传上去，发布
+
+exe 没有数字签名。别人用浏览器下载后第一次运行，Windows 的 SmartScreen 会提醒一次（“更多信息” → “仍要运行”）；自己构建出来的没有这个标记。
+
+### 换一台电脑
+
+- **只想用**：拷过去或从 Releases 下载，双击。第一次启动会自动放入检测到的常用应用，并在 `%LOCALAPPDATA%\DayouDock\` 建配置。旧电脑的 `config.json` 里是那台电脑的路径，不建议照搬，在新电脑上重新添加应用更稳
+- **要改代码**：克隆以后按上面的步骤装 SDK、发布。改代码的规矩和命令在 `AGENTS.md`，做过什么、为什么在 `DEVLOG.md`
+- **要推送回去**：仓库是公开的，读取不用登录；推送要有这个仓库的写权限（本人账号的 SSH 密钥，或 HTTPS 下登录本人账号）。在这个克隆里把提交身份设成个人账号：`git config user.name <名字>`、`git config user.email <邮箱>`。不要把访问令牌写进远端地址或任何文件
+- **新电脑上第一次启动会做的事**：把 Windows 任务栏设成自动隐藏（菜单里能改回）、在开始菜单里放一个 DayouDock 快捷方式、在 `%LOCALAPPDATA%\DayouDock\` 建配置和图标缓存。开机自启默认不开
+- 目前只在一台 Windows 内部预览版（26300）上测过。在别的 Windows 10 / 11 上，窗口层级、任务栏自动隐藏、焦点这三处应该一样，但没有验证过；有不对的地方请记下来
 
 ## 使用
 
@@ -70,11 +113,11 @@ dotnet publish src/DayouDock/DayouDock.csproj -c Release -o dist
 - 右键桌面更换壁纸、打开“桌面”文件夹、进显示设置；右键托盘图标有“显示程序坞”“自动隐藏 Windows 任务栏”等开关
 - 退出后从开始菜单重新打开 DayouDock；程序坞被窗口挡住看不到时，左键点一下托盘图标，或再启动一次 DayouDock，它会跳出来
 - 想回到 Windows 原来的桌面：右键桌面或托盘图标，取消勾选“显示自己的桌面”（小组件跟着一起收起）
-- 配置与日志在 `%LOCALAPPDATA%\DayouDock\`（`config.json` 是当前配置，`config.backup.json` 是上一次保存前的样子，`todos.json` 是待办）
+- 配置与日志在 `%LOCALAPPDATA%\DayouDock\`（`config.json` 是当前配置，`config.backup.json` 是上一次保存前的样子，`todos.json` 是待办，`log.txt` 是日志，`icons\` 是应用图标的缓存）
 
 ## 测试
 
-`tools\run-all-tests.ps1` 在发布版上依次跑全部测试：配置自检、程序坞基本交互、更多应用、添加应用面板、配置备份、程序坞放满、世界时钟、待办、日历、空闲资源占用、自己的桌面、拖动小组件。每个测试的完整输出和截图在 `tools\out\`。
+在仓库目录下用 Windows PowerShell 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1`。它在发布版上依次跑全部测试：配置自检、程序坞基本交互、更多应用、添加应用面板、配置备份、程序坞放满、世界时钟、待办、日历、空闲资源占用、自己的桌面、拖动小组件。每个测试的完整输出和截图在 `tools\out\`。每个测试验什么、输出怎么读，在 `AGENTS.md`。
 
 测试用的是自己的一份配置和日志，不碰 `%LOCALAPPDATA%\DayouDock\` 里的那一份；每个测试结束时都会把原来的程序坞重新启动。要在真实屏幕上点来点去的测试，只在键盘和鼠标闲置 3 分钟后才运行，中途有人碰了鼠标键盘就立刻停下（`-Always` 可以跳过这个等待，`-Only headless-test,more-test` 只跑其中几个）。拖动小组件那一个用的是真实鼠标（程序注入的输入）：卡片压在别的窗口下面，所以它会把挡着的窗口最小化（相当于按一次 Win+D），测完再还原。日历那一个只翻月、点日子，不碰别的程序。
 
