@@ -11,8 +11,9 @@ namespace DayouDock.Platform;
 
 /// <summary>
 /// One monitor's own desktop: an ordinary window painted with the wallpaper, kept right above the Windows desktop
-/// (and so over its icons) and below every other window. It never takes the keyboard focus, gets no taskbar button,
-/// and does not minimize.
+/// (and so over its icons) and below every other window. It gets no taskbar button and does not minimize. A click on
+/// it takes the focus from no window; it holds the focus only when Windows hands it over, as it does when the last
+/// other window was minimized or closed (see the note at the window's creation).
 /// </summary>
 internal sealed unsafe class DesktopWindow : IDisposable
 {
@@ -22,6 +23,8 @@ internal sealed unsafe class DesktopWindow : IDisposable
     // it piece by piece): the paints of one such series copy, the next series renders again.
     private const int ReleaseDelayMs = 2000;
     private const nint ReleaseTimer = 1;
+    private const nint FocusTimer = 2;   // one shot: look again whether the focus is free yet
+    private int _focusTries;             // looks so far while a window is on its way down
 
     private static readonly WndProcDelegate s_wndProc = WindowProc;   // rooted: the window class holds a raw pointer to it
     private static readonly uint s_taskbarCreated = Win32.RegisterWindowMessageW("TaskbarCreated");
@@ -56,7 +59,12 @@ internal sealed unsafe class DesktopWindow : IDisposable
         Bounds = info.Monitor;
         Info = info;
         _self = GCHandle.Alloc(this);
-        Handle = Win32.CreateWindowExW(Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE, ClassName, ClassName, Win32.WS_POPUP,
+        // Not "no activate": when the last other window is minimized or closed, Windows looks for the next window to
+        // hand the focus to, and a desktop that refuses it is skipped. Windows then gives the focus to its taskbar,
+        // which comes out and, holding the focus, never goes back in. This window may take the focus instead, as the
+        // Windows desktop does; then the taskbar stays where it was. A click on it still activates nothing
+        // (WM_MOUSEACTIVATE below).
+        Handle = Win32.CreateWindowExW(Win32.WS_EX_TOOLWINDOW, ClassName, ClassName, Win32.WS_POPUP,
             Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height, 0, 0, s_instance, GCHandle.ToIntPtr(_self));
         if (Handle == 0)
         {
@@ -234,6 +242,54 @@ internal sealed unsafe class DesktopWindow : IDisposable
 
     private sealed record Picture(Bitmap Image, int Stamp);
 
+    /// <summary>
+    /// Asks for the keyboard focus for this desktop, once nobody living holds it: a window is being minimized (or was
+    /// closed) and Windows left the focus with it, with nothing showing, or handed it to its taskbar. Checked again
+    /// shortly while the window is still on its way down; if another window takes the focus, that is that.
+    /// </summary>
+    private void AskForTheFocus()
+    {
+        Win32.KillTimer(Handle, FocusTimer);
+        if (!FocusIsFree() && ++_focusTries < 6) { Win32.SetTimer(Handle, FocusTimer, 80, 0); return; }
+        _focusTries = 0;
+        if (FocusIsFree()) TakeTheFocus();
+    }
+
+    /// <summary>
+    /// Takes the focus that nobody living holds. While the taskbar holds it, it never goes back in; a minimized window
+    /// that holds it keeps taking keystrokes unseen. With this window holding it, keystrokes go nowhere and the taskbar
+    /// stays in. The thread that held the focus has the say about it at that moment, so this thread shares its input
+    /// for the two calls. Nothing else is touched.
+    /// </summary>
+    private void TakeTheFocus()
+    {
+        nint foreground = Win32.GetForegroundWindow();
+        nint holder = foreground != 0 ? foreground : Win32.FindWindowW("Shell_TrayWnd", null);
+        uint ours = Win32.GetCurrentThreadId();
+        uint theirs = Win32.GetWindowThreadProcessId(holder, out _);
+        bool attached = theirs != 0 && theirs != ours && Win32.AttachThreadInput(ours, theirs, true);
+        bool taken = false, granted = false;
+        try
+        {
+            granted = Win32.SetForegroundWindow(Handle);
+            taken = Win32.GetForegroundWindow() == Handle;
+            if (!taken)
+            {
+                Win32.SetActiveWindow(Handle);   // the other way round, through the shared input state
+                taken = Win32.GetForegroundWindow() == Handle;
+            }
+        }
+        finally { if (attached) Win32.AttachThreadInput(ours, theirs, false); }
+        Log.Info($"own desktop: asked for the free focus: {taken} (request granted: {granted}; input shared with the thread that held it: {attached})");
+    }
+
+    /// <summary>Whether no window that shows holds the focus: none, the taskbar, or one that was minimized.</summary>
+    private static bool FocusIsFree()
+    {
+        nint foreground = Win32.GetForegroundWindow();
+        return foreground == 0 || foreground == Win32.FindWindowW("Shell_TrayWnd", null) || Win32.IsIconic(foreground);
+    }
+
     private static void EnsureRegistered()
     {
         if (s_registered) return;
@@ -259,6 +315,9 @@ internal sealed unsafe class DesktopWindow : IDisposable
             case WM.ERASEBKGND: return 1;                        // it is all drawn in one go in WM_PAINT: no flicker
             case WM.PAINT: Paint(); return 0;
             case WM.MOUSEACTIVATE: return Win32.MA_NOACTIVATE;   // a click on the desktop must not take the focus from a window
+            case WM.ACTIVATE when wParam != 0:
+                Log.Info("own desktop: Windows handed it the focus (no other window is left in front)");
+                return 0;
             case WM.RBUTTONUP:
                 Point p = LayeredWindow.MousePoint(lParam);
                 MenuRequested?.Invoke(new Point(Bounds.X + p.X, Bounds.Y + p.Y));
@@ -273,6 +332,12 @@ internal sealed unsafe class DesktopWindow : IDisposable
                 return 0;
             case WM_APP.DesktopPicture:
                 OnPicture(wParam);
+                return 0;
+            case WM_APP.DesktopFocus:
+                AskForTheFocus();
+                return 0;
+            case WM.TIMER when wParam == FocusTimer:
+                AskForTheFocus();   // the window that is being minimized: is the focus free yet?
                 return 0;
             case WM.DESTROY:
                 Visible = false;
@@ -349,17 +414,23 @@ internal sealed class OwnDesktop : IDisposable
     private readonly AppConfig _config;
     private readonly List<DesktopWindow> _windows = new();
     private readonly WinEventDelegate _hookProc;      // rooted for as long as the hook exists
+    private readonly WinEventDelegate _minimizeProc;
     private nint _hook;
+    private nint _minimizeHook;
 
     /// <summary>A right-click on the desktop, in screen coordinates.</summary>
     public Action<Point>? MenuRequested { get; set; }
     /// <summary>One of the desktop's windows let go of its picture: the size of the monitor, once held.</summary>
     public Action? PictureReleased { get; set; }
 
+    private nint _lastForeground;   // the window that was in front before the taskbar was
+    private long _lastTakeover;     // TickCount64 of the last try: the taskbar and the desktop must not trade the focus back and forth
+
     public OwnDesktop(AppConfig config)
     {
         _config = config;
         _hookProc = OnForeground;
+        _minimizeProc = OnMinimizeStarted;
     }
 
     public bool Enabled => _config.Desktop.Enabled;
@@ -402,7 +473,13 @@ internal sealed class OwnDesktop : IDisposable
 
         // From now on the Windows desktop being brought to the front is what asks for the order to be checked.
         if (_hook == 0 && _windows.Count > 0)
+        {
             _hook = Win32.SetWinEventHook(Win32.EVENT_SYSTEM_FOREGROUND, Win32.EVENT_SYSTEM_FOREGROUND, 0, _hookProc, 0, 0, Win32.WINEVENT_OUTOFCONTEXT);
+            _lastForeground = Win32.GetForegroundWindow();   // what is in front now is "the previous one" at the first event
+        }
+        // A window being minimized may be the last one in front: then the desktop asks for the focus (see OnMinimizeStarted).
+        if (_minimizeHook == 0 && _windows.Count > 0)
+            _minimizeHook = Win32.SetWinEventHook(Win32.EVENT_SYSTEM_MINIMIZESTART, Win32.EVENT_SYSTEM_MINIMIZESTART, 0, _minimizeProc, 0, 0, Win32.WINEVENT_OUTOFCONTEXT);
         DesktopSettings desktop = _config.Desktop;
         // A picture that cannot be found is not an error every time: the desktop shows the plain background colour then.
         if (desktop.Wallpaper == DesktopWallpaper.Picture && !string.IsNullOrEmpty(desktop.Path) && !File.Exists(desktop.Path))
@@ -415,6 +492,16 @@ internal sealed class OwnDesktop : IDisposable
         foreach (DesktopWindow window in _windows) window.Dispose();
         _windows.Clear();
         if (_hook != 0) { Win32.UnhookWinEvent(_hook); _hook = 0; }
+        if (_minimizeHook != 0) { Win32.UnhookWinEvent(_minimizeHook); _minimizeHook = 0; }
+    }
+
+    private void OnMinimizeStarted(nint hook, uint evt, nint hwnd, int idObject, int idChild, uint thread, uint time)
+    {
+        // The window of the monitor the pointer is on asks for the focus; it takes it only if the focus turns out to
+        // be free (that window was the last one in front), see DesktopWindow.AskForTheFocus.
+        Win32.GetCursorPos(out POINT p);
+        DesktopWindow target = _windows.FirstOrDefault(w => w.Bounds.Contains(p.X, p.Y)) ?? _windows[0];
+        Win32.PostMessageW(target.Handle, WM_APP.DesktopFocus, 0, 0);
     }
 
     /// <summary>
@@ -433,8 +520,38 @@ internal sealed class OwnDesktop : IDisposable
     {
         // The Windows desktop was brought to the front (the user showed the desktop, or Explorer started again).
         // Until the order is put right it sits above ours.
-        if (hwnd == 0 || Win32.GetShellWindow() != hwnd) return;
-        foreach (DesktopWindow window in _windows) Win32.PostMessageW(window.Handle, WM_APP.DesktopOrder, 0, 0);
+        if (hwnd == 0) return;
+        nint previous = _lastForeground;
+        _lastForeground = hwnd;
+        // The Windows desktop was brought to the front (the user showed the desktop, or Explorer started again).
+        // Until the order is put right it sits above ours.
+        if (Win32.GetShellWindow() == hwnd)
+        {
+            foreach (DesktopWindow window in _windows) Win32.PostMessageW(window.Handle, WM_APP.DesktopOrder, 0, 0);
+            return;
+        }
+        // The taskbar is in front because the window that was in front went away (minimized or closed) while the
+        // pointer is nowhere near the taskbar: Windows hands it the focus then, when no other window is left. A taskbar
+        // that holds the focus never goes back in, so our desktop takes the focus over from it, as the Windows desktop
+        // would have it (see DesktopWindow.TakeTheFocusOver). With the pointer on the taskbar, or the window in front
+        // still there (Win+T, say), the user asked for it: nothing happens.
+        if (hwnd != Win32.FindWindowW("Shell_TrayWnd", null) || _windows.Count == 0) return;
+        bool wentAway = previous != 0 && (!Win32.IsWindow(previous) || Win32.IsIconic(previous));
+        long now = Environment.TickCount64;
+        if (!wentAway || now - _lastTakeover < 1000 || PointerOn(hwnd)) return;
+        Log.Info("own desktop: Windows handed the focus to its taskbar because the window in front went away: the desktop asks for it instead");
+        _lastTakeover = now;
+        Win32.GetCursorPos(out POINT p);
+        DesktopWindow target = _windows.FirstOrDefault(w => w.Bounds.Contains(p.X, p.Y)) ?? _windows[0];
+        Win32.PostMessageW(target.Handle, WM_APP.DesktopFocus, 0, 0);
+    }
+
+    private static bool PointerOn(nint window)
+    {
+        if (!Win32.GetWindowRect(window, out RECT rect)) return true;
+        Win32.GetCursorPos(out POINT p);
+        rect = new RECT { Left = rect.Left - 2, Top = rect.Top - 2, Right = rect.Right + 2, Bottom = rect.Bottom + 2 };
+        return p.X >= rect.Left && p.X < rect.Right && p.Y >= rect.Top && p.Y < rect.Bottom;
     }
 
     public void Dispose() => Hide();

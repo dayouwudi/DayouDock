@@ -143,7 +143,7 @@ internal static class WM
 {
     public const uint CREATE = 0x0001, DESTROY = 0x0002, QUERYENDSESSION = 0x0011, CLOSE = 0x0010, ERASEBKGND = 0x0014,
         SHOWWINDOW = 0x0018, SETTINGCHANGE = 0x001A, ACTIVATEAPP = 0x001C, ENDSESSION = 0x0016, GETMINMAXINFO = 0x0024,
-        SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047,
+        SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047, ACTIVATE = 0x0006,
         CONTEXTMENU = 0x007B, DISPLAYCHANGE = 0x007E, NCCREATE = 0x0081, NCACTIVATE = 0x0086, NCHITTEST = 0x0084,
         TIMER = 0x0113, COMMAND = 0x0111, SYSCOMMAND = 0x0112, MOUSEMOVE = 0x0200, LBUTTONDOWN = 0x0201, LBUTTONUP = 0x0202,
         KEYDOWN = 0x0100, KEYUP = 0x0101, PAINT = 0x000F, SIZE = 0x0005,
@@ -171,6 +171,7 @@ internal static class WM_APP
     public const uint DesktopApply = 0x800B; // show, hide or update our own desktop (deferred, so it never delays the dock's first frame)
     public const uint DesktopPicture = 0x800C; // a desktop window's picture, rendered on a thread
     public const uint ShowDock = 0x800D;        // a second start of DayouDock: show the dock, as the tray menu does
+    public const uint DesktopFocus = 0x800E;    // our desktop is to take the focus over from the Windows taskbar
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>
@@ -284,6 +285,18 @@ internal static partial class Win32
 
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool GetCursorPos(out POINT p);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    internal static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool AttachThreadInput(uint thread, uint threadToShareWith, bool attach);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern nint SetActiveWindow(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool IsWindow(nint hWnd);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT e);
