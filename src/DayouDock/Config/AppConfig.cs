@@ -42,12 +42,28 @@ public sealed class WorldClockSettings
 
     /// <summary>A zone where it is night (22:00–07:00) is dimmed and has a moon.</summary>
     public bool DimAtNight { get; set; } = true;
+
+    /// <summary>Where the card was put by hand. Null: where it goes by default, the top right of the screen.</summary>
+    public CardPlace? Place { get; set; }
+}
+
+/// <summary>
+/// Where a card on our own desktop (the world clock, the to-do list) was put by hand: its top left in DIPs (1/96 of
+/// an inch, as Windows counts them) from the top left of the screen.
+/// </summary>
+public sealed class CardPlace
+{
+    public double Left { get; set; }
+    public double Top { get; set; }
 }
 
 public sealed class TodoSettings
 {
     /// <summary>A card at the top right of our own desktop with the to-do list (its items are kept in todos.json).</summary>
     public bool Enabled { get; set; } = true;
+
+    /// <summary>Where the card was put by hand (see <see cref="CardPlace"/>).</summary>
+    public CardPlace? Place { get; set; }
 }
 
 /// <summary>One thing to do. Files written before a field existed may lack it: the defaults hold then.</summary>

@@ -43,7 +43,8 @@ internal static class Diagnostics
     /// more (open the more-apps sheet)  running (open the sheet of the running apps behind the overflow entry)
     /// zorder (print the visible top-level windows, front first).
     /// clocktick (what the minute brings the cards on our desktop, now, said in the log)  clockpaint (the same, painted
-    /// even where a window covers them)  zone:<time zone> (add a zone to the world clock or take it out, as the menu does).
+    /// even where a window covers them)  zone:<time zone> (add a zone to the world clock or take it out, as the menu does)
+    /// place:clock | place:todo (a card back to the top right of the screen, as its menu does).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
     /// Coordinates are window pixels unless said otherwise.
@@ -114,6 +115,12 @@ internal static class Diagnostics
                     Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
                 }
                 finally { Marshal.FreeHGlobal(text); }
+                continue;
+            }
+            if (verb == "place")
+            {
+                // A card back to the top right of the screen, as its menu's "放回默认位置" does ("place:clock", "place:todo").
+                Win32.PostMessageW(hwnd, WM_APP.CardHome, argument == "todo" ? 1 : 0, 0);
                 continue;
             }
             if (verb is "tmove" or "tclick" or "trclick" or "tleave")

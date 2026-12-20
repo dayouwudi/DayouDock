@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using DayouDock.Config;
 using DayouDock.Dock;
@@ -6,21 +7,22 @@ using DayouDock.Dock;
 namespace DayouDock.Widgets;
 
 /// <summary>
-/// The world clock: a card at the top right of our own desktop with the time in the zones chosen (right-click),
-/// this computer's own first. A zone where it is night (22:00–07:00) is dimmed and has a moon; where it is not the
-/// same day as here, that is said (昨天 / 明天).
+/// The world clock: a card on our own desktop (at the top right of the screen unless it was carried elsewhere) with
+/// the time in the zones chosen (right-click), this computer's own first: two to a line, each with its city over a
+/// large time. A zone where it is night (22:00–07:00) is dimmed and has a moon; where it is not the same day as here,
+/// a small badge says so (昨天 / 明天).
 /// </summary>
 internal sealed class WorldClock : WidgetWindow
 {
-    private const float Width = 232, PadX = 16, HeaderH = 36, RowH = 30, FooterH = 12;
+    private const float PadX = 18, PadTop = 14, PadBottom = 18, HeaderH = 44, CellW = 120, CellH = 56, ColGap = 16, RowGap = 14;
+    private const float CityLineH = 18, BadgeH = 17, Moon = 12;
     private const int NightFrom = 22, NightUntil = 7;
 
     private sealed record Row(ZoneInfo Zone, DateTimeOffset There, bool Night, int DaysFromHere);
 
     private readonly AppConfig _config;
-    private readonly StringFormat _typo = new(StringFormat.GenericTypographic);
     private readonly List<ZoneInfo> _zones = new();
-    private Font? _title, _date, _mark, _time, _cityCjk, _cityLatin;
+    private Font? _date, _mark, _time, _cityCjk, _cityLatin;
     private float _fontDpi;
     private string _described = "";
 
@@ -30,7 +32,6 @@ internal sealed class WorldClock : WidgetWindow
     }
 
     protected override string Name => "clock";
-    protected override float Radius => 16f;
 
     /// <summary>The zones to show, following the configuration. Unknown ids are left out and said once.</summary>
     public void ReadZones()
@@ -44,7 +45,12 @@ internal sealed class WorldClock : WidgetWindow
         _stale = true;
     }
 
-    protected override SizeF? Measure() => _zones.Count == 0 ? null : new SizeF(Width, HeaderH + RowH * _zones.Count + FooterH);
+    /// <summary>Two zones to a line (one line for one zone, three to a line from five): the card is as wide as its line, as high as its lines.</summary>
+    private int Columns => Math.Min(3, (_zones.Count + 1) / 2);
+
+    protected override SizeF? Measure() => _zones.Count == 0 ? null :
+        new(2 * PadX + Columns * CellW + (Columns - 1) * ColGap,
+            HeaderH + PadBottom + (_zones.Count + Columns - 1) / Columns * CellH + ((_zones.Count + Columns - 1) / Columns - 1) * RowGap);
 
     private IEnumerable<Row> Rows(DateTimeOffset now)
     {
@@ -65,100 +71,123 @@ internal sealed class WorldClock : WidgetWindow
         Color Ink(int alpha) => dark ? Color.FromArgb(alpha, 255, 255, 255) : Color.FromArgb(alpha, 0, 0, 0);
 
         var card = new RectangleF(Card.X, Card.Y, Card.Width, Card.Height);
-        float left = card.Left + PadX * s, right = card.Right - PadX * s;
         DateTimeOffset now = DateTimeOffset.Now;
 
-        // The title, and today's date on the right.
-        float titleTop = card.Top + 10 * s;
-        using (var title = new SolidBrush(Ink(dark ? 175 : 135)))
-            g.DrawString("世界时钟", _title!, title, left, titleTop, _typo);
+        // Today's date.
         string date = $"{now.Month}月{now.Day}日 周{"日一二三四五六"[(int)now.DayOfWeek]}";
-        SizeF dateSize = g.MeasureString(date, _date!, new SizeF(float.MaxValue, float.MaxValue), _typo);
-        float titleHeight = _title!.GetHeight(g);
-        using (var dateBrush = new SolidBrush(Ink(dark ? 160 : 120)))
-            g.DrawString(date, _date!, dateBrush, right - dateSize.Width, titleTop + (titleHeight - dateSize.Height) / 2, _typo);
+        using (var ink = new SolidBrush(Ink(dark ? 208 : 178)))
+            g.Line(date, _date!, ink, card.Left + PadX * s, card.Top + PadTop * s, CityLineH * s);
 
-        // One line per zone.
+        // One cell per zone, left to right, then down.
+        int cols = Columns;
         var said = new List<string>();
-        float rowTop = card.Top + HeaderH * s;
+        int index = 0;
         foreach (Row row in Rows(now))
         {
-            float middle = rowTop + RowH * s / 2;
-            bool cjk = row.Zone.Name.Any(c => c >= 0x2E80);
-            Font cityFont = cjk ? _cityCjk! : _cityLatin!;
-            float x = left;
-            if (row.Night)
-            {
-                DrawMoon(g, x + 4.5f * s, middle, 4.5f * s, Ink(dark ? 190 : 150));
-                x += 14 * s;
-            }
-            using (var city = new SolidBrush(Ink(row.Night ? (dark ? 120 : 105) : (dark ? 235 : 205))))
-                DrawMiddle(g, row.Zone.Name, cityFont, city, x, middle);
-            string time = row.There.ToString("HH:mm", CultureInfo.InvariantCulture);
-            SizeF timeSize = g.MeasureString(time, _time!, new SizeF(float.MaxValue, float.MaxValue), _typo);
-            using (var timeBrush = new SolidBrush(Ink(row.Night ? (dark ? 150 : 135) : (dark ? 250 : 235))))
-                g.DrawString(time, _time!, timeBrush, right - timeSize.Width, middle - timeSize.Height / 2, _typo);
-            float beforeTime = right - timeSize.Width - 9 * s;
-            if (row.DaysFromHere != 0)
-            {
-                string mark = row.DaysFromHere < 0 ? "昨天" : "明天";
-                SizeF markSize = g.MeasureString(mark, _mark!, new SizeF(float.MaxValue, float.MaxValue), _typo);
-                using var markBrush = new SolidBrush(Ink(dark ? 150 : 115));
-                g.DrawString(mark, _mark!, markBrush, beforeTime - markSize.Width, middle - markSize.Height / 2, _typo);
-            }
-            said.Add(row.Zone.Name + " " + time + (row.Night ? " night" : "") + (row.DaysFromHere != 0 ? row.DaysFromHere < 0 ? " yesterday" : " tomorrow" : ""));
-            rowTop += RowH * s;
+            var cell = new RectangleF(
+                card.Left + (PadX + index % cols * (CellW + ColGap)) * s,
+                card.Top + (HeaderH + index / cols * (CellH + RowGap)) * s, CellW * s, CellH * s);
+            DrawCell(g, row, cell, dark, Ink);
+            said.Add(row.Zone.Name + " " + row.There.ToString("HH:mm", CultureInfo.InvariantCulture) + (row.Night ? " night" : "") + (row.DaysFromHere != 0 ? row.DaysFromHere < 0 ? " yesterday" : " tomorrow" : ""));
+            index++;
         }
         _described = string.Join(", ", said);
     }
 
-    /// <summary>Text standing in the middle of a line, its left edge at <paramref name="x"/>.</summary>
-    private void DrawMiddle(Graphics g, string text, Font font, Brush brush, float x, float middle)
+    private void DrawCell(Graphics g, Row row, RectangleF cell, bool dark, Func<int, Color> ink)
     {
-        SizeF size = g.MeasureString(text, font, new SizeF(float.MaxValue, float.MaxValue), _typo);
-        g.DrawString(text, font, brush, x, middle - size.Height / 2, _typo);
+        float s = Dock.Dpi;
+        float cityLineH = CityLineH * s;
+
+        // The city, with a moon first where it is night, and a badge for another day at the end of the line.
+        float x = cell.Left;
+        if (row.Night)
+        {
+            using var moon = new SolidBrush(ink(dark ? 190 : 160));
+            using var crescent = Crescent(x, cell.Top + (cityLineH - Moon * s) / 2, Moon * s);
+            g.FillPath(moon, crescent);
+            x += (Moon + 5) * s;
+        }
+        string day = row.DaysFromHere < 0 ? "昨天" : "明天";
+        SizeF badge = row.DaysFromHere == 0 ? SizeF.Empty : new SizeF(g.BadgeWidth(day, _mark!, s), BadgeH * s);
+        float room = cell.Right - x - (badge.IsEmpty ? 0f : badge.Width + 6 * s);
+        Font cityFont = row.Zone.Name.Any(c => c >= 0x2E80) ? _cityCjk! : _cityLatin!;
+        using (var city = new SolidBrush(ink(row.Night ? (dark ? 150 : 138) : (dark ? 225 : 200))))
+            g.Clipped(row.Zone.Name, cityFont, city, new RectangleF(x, cell.Top, room, cityLineH));
+        if (!badge.IsEmpty)
+        {
+            // Right after the city, a little apart.
+            float after = x + Math.Min(room, g.Measure(row.Zone.Name, cityFont).Width) + 6 * s;
+            var box = new RectangleF(after, cell.Top + (cityLineH - badge.Height) / 2, badge.Width, badge.Height);
+            using var fill = new SolidBrush(dark ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0));
+            using var text = new SolidBrush(ink(dark ? 205 : 150));
+            g.Badge(day, _mark!, text, fill, box);
+        }
+
+        // The time, large.
+        string time = row.There.ToString("HH:mm", CultureInfo.InvariantCulture);
+        using var timeBrush = new SolidBrush(ink(row.Night ? (dark ? 165 : 150) : (dark ? 245 : 232)));
+        g.Line(time, _time!, timeBrush, cell.Left, cell.Top + cityLineH, cell.Height - cityLineH);
     }
 
     /// <summary>
-    /// A small moon: a disc with a disc bitten out of it at the upper right. The bite is painted in the colour of the
-    /// glass there (the blurred wallpaper changes little over so few pixels), not cut out: cutting would show what is
-    /// behind the window.
+    /// A small crescent: a disc with a disc bitten out of it at the upper right. It is one closed line — the rim of
+    /// the first disc, then the rim of the second, the other way round — so nothing has to be painted over the
+    /// glass around it.
     /// </summary>
-    private void DrawMoon(Graphics g, float x, float middle, float radius, Color colour)
+    private static GraphicsPath Crescent(float x, float y, float size)
     {
-        using (var moon = new SolidBrush(colour))
-            g.FillEllipse(moon, x - radius, middle - radius, 2 * radius, 2 * radius);
-        float s = Dock.Dpi;
-        float biteX = x + 0.68f * s, biteY = middle - 0.54f * s, bite = radius * 0.84f;
-        using var biteBrush = new SolidBrush(GlassColour(new RectangleF(biteX - bite / 3, biteY - bite / 3, bite * 2 / 3, bite * 2 / 3)));
-        g.FillEllipse(biteBrush, biteX - bite, biteY - bite, 2 * bite, 2 * bite);
+        var path = new GraphicsPath();
+        float r = size / 2, cx = x + r, cy = y + r;                         // the moon itself
+        float r2 = r * 0.86f, cx2 = cx + r * 0.42f, cy2 = cy - r * 0.30f;   // the bite
+        float d = MathF.Sqrt((cx2 - cx) * (cx2 - cx) + (cy2 - cy) * (cy2 - cy));
+        float phi = MathF.Atan2(cy2 - cy, cx2 - cx);
+        // Where the two rims meet: as far from the line through both centres as this.
+        float theta = MathF.Acos((d * d + r * r - r2 * r2) / (2 * d * r));
+        float omega = MathF.Acos((d * d + r2 * r2 - r * r) / (2 * d * r2));
+        const int steps = 32;
+        var points = new PointF[2 * steps];
+        int n = 0;
+        for (int i = 0; i <= steps; i++)                                     // the moon's rim, the long way round
+        {
+            float a = phi + theta + (2 * MathF.PI - 2 * theta) * i / steps;
+            points[n++] = new PointF(cx + r * MathF.Cos(a), cy + r * MathF.Sin(a));
+        }
+        for (int i = 1; i < steps; i++)                                      // the bite's rim, back the other way
+        {
+            float a = phi + MathF.PI + omega - 2 * omega * i / steps;
+            points[n++] = new PointF(cx2 + r2 * MathF.Cos(a), cy2 + r2 * MathF.Sin(a));
+        }
+        path.AddPolygon(points);
+        return path;
     }
+
+    /// <summary>Nothing on the card answers to a click: it can be carried from anywhere on it.</summary>
+    protected override bool MoveCursor(Point p) => Card.Contains(p);
 
     protected override string Describe() => _described;
 
     private void EnsureFonts()
     {
-        if (_title is not null && _fontDpi == Dock.Dpi) return;
+        if (_date is not null && _fontDpi == Dock.Dpi) return;
         DropFonts();
         _fontDpi = Dock.Dpi;
-        _title = Dock.CreateFont("世界时钟", 12f);
-        _date = Dock.CreateFont("周六", 11f);
-        _mark = Dock.CreateFont("昨天", 10.5f);
-        _time = Dock.CreateClockFont(17f);
+        _date = Dock.CreateFont("周六", 13f);
+        _mark = Dock.CreateFont("昨天", 11f);
+        _time = Dock.CreateClockFont(26f, semibold: true);
         _cityCjk = Dock.CreateFont("北京", 13f);
         _cityLatin = Dock.CreateFont("New York", 13f);
     }
 
     private void DropFonts()
     {
-        _title?.Dispose(); _date?.Dispose(); _mark?.Dispose(); _time?.Dispose(); _cityCjk?.Dispose(); _cityLatin?.Dispose();
-        _title = _date = _mark = _time = _cityCjk = _cityLatin = null;
+        _date?.Dispose(); _mark?.Dispose(); _time?.Dispose(); _cityCjk?.Dispose(); _cityLatin?.Dispose();
+        _date = _mark = _time = _cityCjk = _cityLatin = null;
     }
 
     public override void Dispose()
     {
         DropFonts();
-        _typo.Dispose();
         base.Dispose();
     }
 }

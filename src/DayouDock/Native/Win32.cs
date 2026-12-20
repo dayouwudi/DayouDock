@@ -177,6 +177,7 @@ internal static class WM_APP
     public const uint ZoneToggle = 0x8010;      // add a time zone to the world clock or take it out (development aid)
     public const uint TodoEdit = 0x8011;        // open the box a to-do is typed in (development aid)
     public const uint TodoType = 0x8012;        // type a to-do into that box and press Enter (development aid)
+    public const uint CardHome = 0x8013;        // a card back to the top right of the screen: 0 the clock, 1 the to-do list (development aid)
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>
@@ -213,7 +214,8 @@ internal static partial class Win32
     public const int ABM_GETTASKBARPOS = 0x00000005;
 
     public static readonly nint HWND_TOP = 0, HWND_BOTTOM = 1, HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;
-    public static readonly nint IDC_ARROW = 32512;
+    public static readonly nint IDC_ARROW = 32512, IDC_SIZEALL = 32646;   // the arrow; the four-way "move" one
+    public const int VK_LBUTTON = 0x01;
 
     // --- user32 ---
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]

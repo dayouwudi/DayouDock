@@ -109,6 +109,10 @@ internal static partial class Win32
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool ReleaseCapture();
 
+    /// <summary>Whether a key or mouse button is down at this moment (its highest bit says so): asked of the system, not a hook.</summary>
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern short GetAsyncKeyState(int vKey);
+
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern nuint SetTimer(nint hWnd, nint id, uint ms, nint callback);
 

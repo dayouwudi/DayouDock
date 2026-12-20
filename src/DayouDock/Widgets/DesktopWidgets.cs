@@ -6,9 +6,10 @@ using DayouDock.Platform;
 namespace DayouDock.Widgets;
 
 /// <summary>
-/// The cards lying on our own desktop (the world clock, the to-do list), at the top right of the screen, one under
-/// the other. They exist only while our own desktop is shown, go to the bottom of the order of windows whenever the
-/// desktop puts itself back in place, and are brought in line with the configuration by <see cref="Apply"/>.
+/// The cards lying on our own desktop (the world clock, the to-do list): at the top right of the screen, one under
+/// the other, unless they were carried elsewhere (the configuration keeps where). They exist only while our own
+/// desktop is shown, go to the bottom of the order of windows whenever the desktop puts itself back in place, and
+/// are brought in line with the configuration by <see cref="Apply"/>.
 /// </summary>
 internal sealed class DesktopWidgets : IDisposable
 {
@@ -47,30 +48,66 @@ internal sealed class DesktopWidgets : IDisposable
         }
         else
         {
-            if (_clock is null) _clock = new WorldClock(_dock, _config) { MenuRequested = ShowClockMenu };
+            if (_clock is null)
+            {
+                _clock = new WorldClock(_dock, _config) { MenuRequested = ShowClockMenu };
+                _clock.PlacedByHand += where => Keep(clock, where);
+            }
             _clock.ReadZones();
+            _clock.Placed = Where(clock.Place);
         }
 
-        if (!desktop || !_config.Todo.Enabled)
+        TodoSettings todo = _config.Todo;
+        if (!desktop || !todo.Enabled)
         {
             if (_todo is not null) Log.Info("to-do list: gone");
             _todo?.Dispose();
             _todo = null;
         }
-        else _todo ??= new TodoWidget(_dock, _todos) { MenuRequested = ShowTodoMenu };
+        else
+        {
+            if (_todo is null)
+            {
+                _todo = new TodoWidget(_dock, _todos) { MenuRequested = ShowTodoMenu };
+                _todo.PlacedByHand += where => Keep(todo, where);
+            }
+            _todo.Placed = Where(todo.Place);
+        }
 
         Update();
+    }
+
+    /// <summary>Where a card was put by hand, as the card is told (null: nowhere yet).</summary>
+    private static PointF? Where(CardPlace? place) => place is null ? null : new PointF((float)place.Left, (float)place.Top);
+
+    /// <summary>
+    /// Where a card was just put by hand goes into the configuration, saved at once: it must not be lost to a crash.
+    /// The others, not moved by anybody, are stacked again: with the clock gone from the top, the to-do list moves up.
+    /// </summary>
+    private void Keep(WorldClockSettings settings, PointF where)
+    {
+        settings.Place = new CardPlace { Left = Math.Round(where.X, 1), Top = Math.Round(where.Y, 1) };
+        _config.Save();
+        Update();
+    }
+
+    private void Keep(TodoSettings settings, PointF where)
+    {
+        settings.Place = new CardPlace { Left = Math.Round(where.X, 1), Top = Math.Round(where.Y, 1) };
+        _config.Save();
     }
 
     /// <summary>Places, makes the glass and paints every card, each as far as it needs it.</summary>
     public void Update()
     {
-        float below = WidgetWindow.EdgeGap;   // the top of the first card, from the top of the screen
+        // The cards nobody moved are stacked from the top of the screen; one that was moved leaves the rest of the stack where it was.
+        float below = WidgetWindow.EdgeGap;   // the top of the next card, from the top of the screen
         if (_clock is { } clock)
         {
             clock.Previewing = Previewing;
             clock.RestsOn(Underneath(clock));
-            below = clock.Update(Monitor, below);
+            float bottom = clock.Update(Monitor, below);
+            below = clock.Placed is null ? bottom : below;
         }
         if (_todo is { } todo)
         {
@@ -112,6 +149,16 @@ internal sealed class DesktopWidgets : IDisposable
     private void ShowClockMenu(Point at) => _dock.ShowClockMenu(at);
     private void ShowTodoMenu(Point at) => _dock.ShowTodoMenu(at, null);
 
+    /// <summary>A card back to where the cards go by default (“放回默认位置”); the other is stacked around it as before.</summary>
+    public void BackToTheDefault(string card)
+    {
+        if (card == "clock") { if (_clock is null) return; _clock.Placed = null; }
+        else if (card == "todo") { if (_todo is null) return; _todo.Placed = null; }
+        else return;
+        Log.Info($"{card}: back to the default place");
+        Update();
+    }
+
     public (string Text, bool Done)? Todo(Guid id) => _todos.Find(id) is { } item ? (item.Text, item.Done) : null;
 
     public void ToggleTodo(Guid id)
@@ -149,6 +196,21 @@ internal sealed class DesktopWidgets : IDisposable
         if (_todo is null) return "no to-do list is shown";
         return _todo.TypeIn(text) ? $"to-do list: typed '{text}' and Enter" : "the box to type in is not open";
     }
+
+    /// <summary>For a development picture: a card carried to where it is asked for (<c>--preview … drag=clock:600,300</c>).</summary>
+    public string Carry(string card, float x, float y) => card switch
+    {
+        "clock" => _clock?.CarryForPicture(x, y) ?? "no world clock is shown",
+        "todo" => _todo?.CarryForPicture(x, y) ?? "no to-do list is shown",
+        _ => $"no card is called '{card}'",
+    };
+
+    /// <summary>For a development picture: the pointer as if resting on line <paramref name="line"/> of a card (<c>--preview … hover=todo:2</c>).</summary>
+    public string Hover(string card, int line) => card switch
+    {
+        "todo" => _todo?.HoverForPicture(line) ?? "no to-do list is shown",
+        _ => $"no card is called '{card}' takes the pointer",
+    };
 
     public void SavePictures(string prefix)
     {

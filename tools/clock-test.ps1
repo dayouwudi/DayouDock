@@ -1,9 +1,10 @@
 # Test of the world clock on the published build. Its card must lie at the top right of our own desktop, right above
 # the desktop's window and below every other window; it shows the time of the zones chosen (this computer's own first,
-# then a few common ones), dimmed where it is night and marked where it is not the same day; a zone is added and taken
-# out as the menu does; while a window covers the card nothing is painted; and it ticks once a minute. A small window
-# of the test's own is maximized over the card for a moment (closed again, that one process). Runs the dock with a
-# configuration of the test's own; the user's is never touched (see test-config.ps1).
+# then a few common ones), two to a line, dimmed where it is night and marked where it is not the same day; a zone is
+# added and taken out as the menu does; while a window covers the card nothing is painted; and it ticks once a minute.
+# (That the card can be carried elsewhere is widget-drag-test.ps1.) A small window of the test's own is maximized over
+# the card for a moment (closed again, that one process). Runs the dock with a configuration of the test's own; the
+# user's is never touched (see test-config.ps1).
 param([string]$Exe = '', [switch]$Always)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -45,6 +46,7 @@ function Describe-Clock {
     return ('#{0:X8} visible {1}, at {2},{3} {4}x{5}' -f [int64]$h, [ClockTestNative]::IsWindowVisible($h), $r.Left, $r.Top, ($r.Right - $r.Left), ($r.Bottom - $r.Top))
 }
 function Get-ClockHeight { $r = Get-Rect (Get-ClockWindow); if ($null -eq $r) { return 0 }; return $r.Bottom - $r.Top }
+function Get-ClockWidth { $r = Get-Rect (Get-ClockWindow); if ($null -eq $r) { return 0 }; return $r.Right - $r.Left }
 function Start-Dock([string]$json) {
     Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
@@ -99,9 +101,9 @@ $base = '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":48,"Magnifi
 $app = $null
 try {
     Start-Dock ($base + '}')
-    "1. the card: $(Describe-Clock)   (expected: visible; with the 125 % of this screen its window is 360 wide, at x 1570 and y -10: the card itself 25 px from the top and the right edge of the screen)"
+    "1. the card: $(Describe-Clock)   (expected: visible; with the 125 % of this screen its window is 435 wide, at x 1495 and y -10: the card itself 25 px from the top and 25 px from the right edge of the screen)"
     $r = Get-Rect (Get-ClockWindow)
-    if ($r) { "   the card on screen: $($r.Left + 35),$($r.Top + 35) $($r.Right - $r.Left - 70)x$($r.Bottom - $r.Top - 70), its right edge at $($r.Right - 35)   (expected: 1605,25; 290x210; right edge 1895)" }
+    if ($r) { "   the card on screen: $($r.Left + 35),$($r.Top + 35) $($r.Right - $r.Left - 70)x$($r.Bottom - $r.Top - 70), its right edge at $($r.Right - 35)   (expected: 1530,25; 365x235; right edge 1895)" }
 
     # Above our desktop, below everything that shows.
     $order = @(& $Exe --poke zorder 2>$null | Where-Object { $_ -match '^[0-9A-F]{8}\s' })
@@ -133,11 +135,11 @@ try {
 
     Assert-UserStillAway "step 4"
     # A zone in and out, the way the menu does it.
-    $before = Get-ClockHeight
+    $before = Get-ClockWidth
     Invoke-Dock @('--poke', '"zone:Tokyo Standard Time"', 'wait:400')
-    $added = Get-ClockHeight
+    $added = Get-ClockWidth
     $saved = (Get-Content $config -Raw | ConvertFrom-Json).WorldClock
-    "4. after adding a zone: the card grew by $($added - $before) px; saved: $($saved.Zones.Count) zones, chosen: $($saved.ZonesChosen)   (expected: 38 px; 5 and True)"
+    "4. after adding a zone (the fifth: a third column): the card grew by $($added - $before) px in width; saved: $($saved.Zones.Count) zones, chosen: $($saved.ZonesChosen)   (expected: 170; 5 and True)"
     $tick = Get-Tick 'clockpaint'
     $withTokyo = @($local) + @('Romance Standard Time', 'Eastern Standard Time', 'Pacific Standard Time' | Where-Object { $_ -ne $local }) + @('Tokyo Standard Time')
     $expected = Expected-Now $withTokyo
@@ -146,8 +148,8 @@ try {
     "   as it must be: $expected"
     "   the same: $($tick.Now -eq $expected)   (expected True)"
     Invoke-Dock @('--poke', '"zone:Tokyo Standard Time"', 'wait:400')
-    $removed = Get-ClockHeight
-    "   after taking it out again: the card is back to $removed px high, $((Get-Content $config -Raw | ConvertFrom-Json).WorldClock.Zones.Count) zones   (expected: $before and 4)"
+    $removed = Get-ClockWidth
+    "   after taking it out again: the card is back to $removed px wide, $((Get-Content $config -Raw | ConvertFrom-Json).WorldClock.Zones.Count) zones   (expected: $before and 4)"
 
     Assert-UserStillAway "step 5"
     # A window over the card: nothing is painted until it is gone.

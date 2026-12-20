@@ -29,6 +29,7 @@ internal enum Cmd : uint
     HideTaskbar,
     ClockToggle, ClockNight,
     TodoToggle, TodoClearDone, TodoItemToggle, TodoItemDelete,
+    ClockBackToDefault, TodoBackToDefault,
     /// <summary>From here on: a time zone in the menu as it was shown (see <see cref="_zoneMenu"/>).</summary>
     ClockZoneBase = 1000,
 }
@@ -159,6 +160,7 @@ internal sealed class DockApp : IDisposable
         Win32.RegisterShellHookWindow(_window.Handle);
         _style = CurrentStyle();
         _hasVariableFont = HasFont("Segoe UI Variable Text");
+        _accent = ReadAccent();
         double tFonts = Log.MsSinceStart();
         Log.Info($"startup: {tFonts:F0} ms after the font check");
 
@@ -223,13 +225,57 @@ internal sealed class DockApp : IDisposable
 
     // ---------------------------------------------------------------- geometry & assets
 
-    private GlassStyle CurrentStyle() => Theme.AppsUseLightTheme() ? GlassStyle.FrostedLight : GlassStyle.FrostedDark;
+    /// <summary>
+    /// The glass as Windows is dressed now — or, for a development picture, as asked for through the environment
+    /// (GLASSDOCK_TEST_DARK=1: the dark one, whatever this computer uses), so that both can be looked at without
+    /// changing the user's settings.
+    /// </summary>
+    private GlassStyle CurrentStyle() =>
+        Environment.GetEnvironmentVariable("GLASSDOCK_TEST_DARK") == "1" || !Theme.AppsUseLightTheme() ? GlassStyle.FrostedDark : GlassStyle.FrostedLight;
 
     /// <summary>True when the font family is installed. Asking GDI+ for one family is far cheaper than listing them all.</summary>
-    private static bool HasFont(string family)
+    internal static bool HasFont(string family)
     {
         try { using var candidate = new FontFamily(family); return true; }
         catch (ArgumentException) { return false; }
+    }
+
+    private static Color _accent = Color.FromArgb(0, 120, 212);
+
+    /// <summary>
+    /// The colour Windows is dressed in (chosen in its settings; Windows' own blue when none can be read), made to
+    /// show on the cards: deep on a light card, lighter on a dark one. White shows well on it. The tick of a to-do
+    /// item that is done is this colour.
+    /// </summary>
+    internal Color Accent
+    {
+        get
+        {
+            // Deep on a light card, and on a dark one not lighter than this (white must show on it).
+            float l = Luminance(_accent);
+            float target = _style.Dark ? 0.52f : 0.36f;
+            if (_style.Dark ? l >= target - 0.06f && l <= target + 0.06f : l <= target) return _accent;
+            bool lift = _style.Dark && l < target;
+            // Mixed with white or with black until it is as light as that (how far is one step, as lightness is linear in the mix).
+            float t = lift ? (target - l) / (1f - l) : 1f - target / l;
+            int Mix(int channel) => (int)MathF.Round(lift ? channel + (255 - channel) * t : channel * (1f - t));
+            return Color.FromArgb(Mix(_accent.R), Mix(_accent.G), Mix(_accent.B));
+        }
+    }
+
+    private static float Luminance(Color c) => (0.299f * c.R + 0.587f * c.G + 0.114f * c.B) / 255f;
+
+    /// <summary>The accent colour out of the registry, in the 0xAARRGGBB form the DWM keeps it; Windows' blue when it cannot be read.</summary>
+    private static Color ReadAccent()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
+            if (key?.GetValue("AccentColor") is int argb && (uint)argb >> 24 != 0)
+                return Color.FromArgb(255, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException) { Log.Warn($"the accent colour could not be read: {ex.Message}"); }
+        return Color.FromArgb(0, 120, 212);
     }
 
     private void ReadScreenMetrics()
@@ -604,11 +650,13 @@ internal sealed class DockApp : IDisposable
 
     /// <summary>
     /// The font of the times of the world clock: meant for figures at a size, from the family Windows uses for its
-    /// own clock, falling back to a plain semibold where that is not installed.
+    /// own clock (semibold when asked), falling back to a plain weight where those are not installed.
     /// </summary>
-    internal Font CreateClockFont(float dipPoints)
+    internal Font CreateClockFont(float dipPoints, bool semibold = false)
     {
-        string? family = HasFont("Segoe UI Variable Display") ? "Segoe UI Variable Display" : HasFont("Segoe UI Semibold") ? "Segoe UI Semibold" : null;
+        string? family = semibold
+            ? HasFont("Segoe UI Variable Display Semibold") ? "Segoe UI Variable Display Semibold" : HasFont("Segoe UI Semibold") ? "Segoe UI Semibold" : null
+            : HasFont("Segoe UI Variable Display") ? "Segoe UI Variable Display" : null;
         if (family is null) return CreateFont("0123456789", dipPoints, FontStyle.Bold);
         return new Font(family, dipPoints * _m.Dpi * 72f / 96f, FontStyle.Regular, GraphicsUnit.Point);
     }
@@ -838,6 +886,7 @@ internal sealed class DockApp : IDisposable
         // Development aid: open the box a to-do is typed in, as a click on its line does.
         if (msg == WM_APP.TodoEdit) { Log.Info(_widgets.OpenTodoEdit()); return 0; }
         if (msg == WM_APP.TodoType) { Log.Info(_widgets.TypeTodo(_todoToType)); return 0; }
+        if (msg == WM_APP.CardHome) { Log.Info(BackToTheDefault(wParam == 0 ? "clock" : "todo")); return 0; }
         // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
         if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
@@ -1752,6 +1801,7 @@ internal sealed class DockApp : IDisposable
     private void AppendTodoMenu(MenuBuilder menu)
     {
         menu.Item(Cmd.TodoToggle, "显示待办", isChecked: _config.Todo.Enabled);
+        if (_config.Todo.Place is not null) menu.Item(Cmd.TodoBackToDefault, "放回默认位置");
         menu.Item(Cmd.TodoClearDone, "清除已完成的待办");
     }
 
@@ -1771,6 +1821,7 @@ internal sealed class DockApp : IDisposable
         WorldClockSettings clock = _config.WorldClock;
         menu.Item(Cmd.ClockToggle, "显示世界时钟", isChecked: clock.Enabled);
         menu.Item(Cmd.ClockNight, "夜间变灰（22:00–07:00）", isChecked: clock.DimAtNight);
+        if (clock.Place is not null) menu.Item(Cmd.ClockBackToDefault, "放回默认位置");
         _zoneMenu.Clear();
         var shown = new HashSet<string>(Zones.Shown(_config), StringComparer.OrdinalIgnoreCase);
         menu.Submenu("时区（点一下添加，再点一下移除）", groups =>
@@ -1991,20 +2042,28 @@ internal sealed class DockApp : IDisposable
     /// shadow into the margin around it. Cheap: the blurred wallpaper is cached.
     /// </summary>
     internal Bitmap BuildSheet(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip) =>
-        Bake(windowBounds, sheet, cornerRadiusDip, shadowOpacity: 0.34f, shadowOffset: 12f, shadowBlur: 28f);
+        Bake(windowBounds, sheet, _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = 0.34f, ShadowOffset = 12f, ShadowBlur = 28f });
 
-    /// <summary>The same glass for a small card lying on our desktop (see WidgetWindow): a softer shadow close to it.</summary>
+    /// <summary>
+    /// The glass for a small card lying on our desktop (see WidgetWindow). Calmer than the plate: more tint and far
+    /// less grain, so that the text on it stands on even ground whatever the wallpaper is like behind it; a close,
+    /// soft shadow.
+    /// </summary>
     internal Bitmap BuildCard(Rectangle windowBounds, RectangleF card, float cornerRadiusDip) =>
-        Bake(windowBounds, card, cornerRadiusDip, shadowOpacity: 0.26f, shadowOffset: 4f, shadowBlur: 14f);
+        Bake(windowBounds, card, _style with
+        {
+            CornerRadius = cornerRadiusDip, TintTop = 208, TintBottom = 192, Sheen = 10, Noise = 0.014f,
+            Border = _style.Dark ? 64 : 44,
+            ShadowOpacity = 0.28f, ShadowOffset = 4f, ShadowBlur = 14f,
+        });
 
-    private Bitmap Bake(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip, float shadowOpacity, float shadowOffset, float shadowBlur)
+    private Bitmap Bake(Rectangle windowBounds, RectangleF sheet, GlassStyle style)
     {
         EnsureWallpaper(CurrentWallpaper());
         var origin = new Point(
             (int)MathF.Round((windowBounds.X - _blurArea.X) * Quarter),
             (int)MathF.Round((windowBounds.Y - _blurArea.Y) * Quarter));
-        return GlassBackground.Build(windowBounds.Size, sheet, _m.Dpi,
-            _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = shadowOpacity, ShadowOffset = shadowOffset, ShadowBlur = shadowBlur },
+        return GlassBackground.Build(windowBounds.Size, sheet, _m.Dpi, style,
             _wallpaperBlur, Quarter, transparentFill: false, origin);
     }
 
@@ -2218,6 +2277,9 @@ internal sealed class DockApp : IDisposable
                 ApplyDesktop();
                 break;
             case Cmd.TodoClearDone: _widgets.ClearDoneTodos(); break;
+            case Cmd.ClockBackToDefault or Cmd.TodoBackToDefault:
+                BackToTheDefault(cmd == Cmd.ClockBackToDefault ? "clock" : "todo");
+                break;
             case Cmd.TodoItemToggle when _todoMenuItem is { } todoId: _widgets.ToggleTodo(todoId); break;
             case Cmd.TodoItemDelete when _todoMenuItem is { } deadId: _widgets.RemoveTodo(deadId); break;
             case Cmd.ItemShowInFolder when item is not null:
@@ -2240,6 +2302,20 @@ internal sealed class DockApp : IDisposable
         UpdateOverlap();
         UpdateVisibility();
         _pump.RequestFrame();
+    }
+
+    /// <summary>
+    /// A card on our own desktop back to where the cards go by default (its menu's “放回默认位置”, after somebody
+    /// carried it elsewhere): where it was put is forgotten, and saved as forgotten.
+    /// </summary>
+    internal string BackToTheDefault(string card)
+    {
+        if (card == "clock") _config.WorldClock.Place = null;
+        else if (card == "todo") _config.Todo.Place = null;
+        else return $"no card is called '{card}'";
+        _config.Save();
+        _widgets.BackToTheDefault(card);
+        return $"{card}: back to the default place";
     }
 
     private void ApplySizeSettings()
@@ -2320,7 +2396,7 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>Off-screen preview for development: settles the hover animation and saves the composed surface.</summary>
-    public void Preview(string path, int hoverIndex, int extraRunning = 0)
+    public void Preview(string path, int hoverIndex, int extraRunning = 0, IReadOnlyList<(string Card, float X, float Y)>? carried = null, (string Card, int Line)? hovered = null)
     {
         while (_iconQueue.Count > 0) LoadNextIcon();   // an off-screen picture should show the finished dock
         if (extraRunning > 0) AddExampleRunningApps(extraRunning);
@@ -2342,6 +2418,8 @@ internal sealed class DockApp : IDisposable
         // The cards on our desktop are drawn too (their windows stay hidden: see DesktopWidgets.Previewing).
         _widgets.Previewing = true;
         _widgets.Apply();
+        foreach ((string card, float x, float y) in carried ?? []) Log.Info(_widgets.Carry(card, x, y));
+        if (hovered is { } on) Log.Info(_widgets.Hover(on.Card, on.Line));
         SnapshotTo(path);
     }
 

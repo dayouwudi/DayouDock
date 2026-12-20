@@ -60,15 +60,16 @@ function Start-Dock([string]$json) {
     Start-Sleep -Milliseconds 1500
     if (Log-Lines 'config could not be read') { "   (the configuration the test wrote could not be read: the dock fell back on the one from before)" }
 }
-# Where things are on the card in window pixels, with the 125 % of this screen: the card is 290 wide, its line for
-# new items 43 high; a row is 38 high; the circles 29 from the card's left, the crosses 10 from its right.
-$cardLeft = 35; $firstRow = 152; $rowStep = 38; $circleX = $cardLeft + 29; $crossX = 315
+# Where things are on the card in window pixels, with the 125 % of this screen: the card is 365 wide; its line for
+# new items is 48 high, 50 below the card's top; a row is 42.5 high; the circles 34 from the card's left, the crosses
+# 10 from the edge the cross begins at (which is 42.5 from the card's right).
+$cardLeft = 35; $firstRow = 169; $rowStep = 43; $circleX = $cardLeft + 34; $crossX = 367
 
 try {
     Remove-Item $todos, "$todos.broken.json", "$todos.tmp" -ErrorAction SilentlyContinue
     $base = '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":48,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":true,"WorldClock":{"Enabled":false},"Pinned":[{"Target":"C:\\WINDOWS\\explorer.exe","Name":"Explorer"}]'
     Start-Dock ($base + '}')
-    "1. the empty card: $(Describe-Window (Get-Card))   (expected: visible; its window 360 wide and 220 high, at x 1570 and y -10: the card itself at 1605,25, 25 px from the top and the right edge of the screen)"
+    "1. the empty card: $(Describe-Window (Get-Card))   (expected: visible; its window 435 wide and 188 high, at x 1495 and y -10: the card itself at 1530,25, 25 px from the top and the right edge of the screen, with its title and the line to type in only)"
     $order = @(& $Exe --poke zorder 2>$null | Where-Object { $_ -match '^[0-9A-F]{8}\s' })
     $cardAt = -1; $deskAt = -1
     for ($i = 0; $i -lt $order.Count; $i++) {
@@ -82,12 +83,12 @@ try {
     Invoke-Dock @('--poke', 'todoedit', 'wait:700')
     $box = Get-Box
     $edit = [TodoTestNative]::FindWindowExW($box, [IntPtr]::Zero, 'Edit', $null)
-    "3. the box to type in: $(Describe-Window $box); its edit control: $('{0:X8}' -f [int64]$edit)   (expected: visible at 1625,70 250x42, right over the card's line, with an edit control in it)"
+    "3. the box to type in: $(Describe-Window $box); its edit control: $('{0:X8}' -f [int64]$edit)   (expected: visible at 1553,75 320x48, right over the card's line, with an edit control in it)"
     Invoke-Dock @('--poke', '"todo:Buy milk"', 'wait:500', '"todo:Reply to the mail"', 'wait:500')
     $saved = @(Get-Saved)
     "   typed two: $($saved.Count) saved: $($saved | ForEach-Object { $_.Text })   (expected: 2: Buy milk, Reply to the mail)"
-    "   the card grew to $(Get-CardHeight) px high; the box is still open: $([TodoTestNative]::IsWindowVisible($box))   (expected: 258 and True)"
-    "   the box again: $(Describe-Window $box)   (expected: still at 1625,70 250x42, over the line, which did not move)"
+    "   the card grew to $(Get-CardHeight) px high; the box is still open: $([TodoTestNative]::IsWindowVisible($box))   (expected: 288 and True)"
+    "   the box again: $(Describe-Window $box)   (expected: still at 1553,75 320x48, over the line, which did not move)"
     $order = @(& $Exe --poke zorder 2>$null | Where-Object { $_ -match '^[0-9A-F]{8}\s' })
     $boxAt = [Array]::IndexOf($order, @($order | Where-Object { $_ -match 'DayouDock\.Edit' })[0])
     $cardAt = [Array]::IndexOf($order, @($order | Where-Object { $_ -match '"DayouDock\.Todo"' })[0])
@@ -132,7 +133,7 @@ try {
     Start-Dock ($base + '}')
     $saved = @(Get-Saved)
     "   after a restart with a list of three (one done yesterday): the card $(Describe-Window (Get-Card))"
-    "   saved now: $($saved.Count): $(($saved | ForEach-Object { $_.Text }) -join ', ')   (expected: 2: the one done yesterday was cleared; the card 258 px high)"
+    "   saved now: $($saved.Count): $(($saved | ForEach-Object { $_.Text }) -join ', ')   (expected: 2: the one done yesterday was cleared; the card 288 px high)"
     [void](Invoke-Dock @('--snapshot', "$out\t3"))
 
     Assert-UserStillAway "step 7"

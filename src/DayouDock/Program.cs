@@ -1,3 +1,4 @@
+using System.Globalization;
 using DayouDock.Config;
 using DayouDock.Dock;
 using DayouDock.Native;
@@ -121,14 +122,31 @@ internal static class Program
             // runs beside a dock that is already running (it never enters the message loop).
             // "--preview <prefix> [hovered icon] [running apps to add]": the third value puts as many make-believe
             // running apps on the dock as asked for, to see it shrink and fold without opening them.
+            // Anywhere after the prefix, "drag=clock:600,300" or "drag=todo:…" carries a card on the desktop to that
+            // place (DIPs from the top left of the screen) the way the pointer would, and "hover=todo:2" puts the
+            // pointer on a line of the to-do list, before the picture is taken.
             Log.Init(AppConfig.LogPath);
             var previewConfig = AppConfig.Load();
             int value = args.Length > 2 && int.TryParse(args[2], out int parsed) ? parsed : -1;
             int extra = args.Length > 3 && int.TryParse(args[3], out int added) ? added : 0;
+            var carried = new List<(string Card, float X, float Y)>();
+            (string Card, int Line)? hovered = null;
+            foreach (string arg in args.Skip(2))
+            {
+                int equal = arg.IndexOf('=');
+                if (equal < 0) continue;
+                string[] parts = arg[(equal + 1)..].Split(':', ',');
+                if (arg.StartsWith("drag=", StringComparison.Ordinal) && parts.Length == 3
+                    && float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
+                    && float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float y))
+                    carried.Add((parts[0], x, y));
+                else if (arg.StartsWith("hover=", StringComparison.Ordinal) && parts.Length == 2 && int.TryParse(parts[1], out int line))
+                    hovered = (parts[0], line);
+            }
             using (var preview = new DockApp(previewConfig, showWelcome: false))
             {
                 preview.Start();
-                if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value, extra);
+                if (args[0] == "--preview") preview.Preview(args[1], value < 0 ? 2 : value, extra, carried, hovered);
                 else
                 {
                     if (extra > 0) preview.AddExampleRunningApps(extra);
