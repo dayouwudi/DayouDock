@@ -1,0 +1,227 @@
+# 在这份代码上工作
+
+给 AI 助手看的说明，人也可以看。三份文档各管一件事：
+
+- `README.md`：它是什么、怎么用、怎么构建（给用的人）
+- `AGENTS.md`（本文件）：改代码之前必须知道的事——硬约束、目录、命令、测试的规矩、踩过的坑
+- `DEVLOG.md`：做过什么、为什么这样做、量出来的数字、还没验证的东西
+
+动手之前把本文件读完。维护这个项目的人不是开发者，只是用这个程序：向他汇报用平实的中文，说清楚做了什么、量到了什么、哪些没有验证。
+
+## 它是什么
+
+Windows 上的 macOS 风格桌面：玻璃程序坞、自己的桌面（盖住 Windows 桌面图标的一层壁纸）、三张小组件卡片（世界时钟、待办、日历）。一个 C# 进程（.NET 10，自包含、单文件，裁剪后约 12 MB），Win32 分层窗口加 GDI+ 自己画，不用 WPF / WinForms / WebView，不用 GPU。唯一的 NuGet 依赖是 `System.Drawing.Common`。
+
+做它的目标只有一句话：挂着也感觉不到它存在。
+
+## 硬约束
+
+任何改动都不能破下面这些。拿不准就先量（`tools\measure-idle.ps1`，任务管理器里的提交内存）。
+
+- **空闲 CPU ≈ 0。** 安静的时候没有定时器、没有唤醒。动画只在动的时候跑（`Dock/FramePump.cs`）；卡片每分钟看一次；要等一会儿的事用一次性定时器，用完就停；热路径不写日志。
+- **内存小。** 提交内存约 20–35 MB。位图用完就放；面板关闭之后、系统事件（锁屏、通知、电源、显示变化）之后整理一次内存；不留常驻的大图。
+- **不抢焦点。** 从不从正在使用的窗口那里拿键盘焦点。除了待办输入框和“添加应用”面板的搜索框（都是点进去才拿，点到别处就还回去），别的窗口都不激活；自己的桌面只在焦点没有窗口要的时候才接过来。
+- **不装全局钩子，不替换外壳。** 不往别的进程里注入代码（监听运行中的应用用的是进程外的 WinEvent 钩子，见 `Items/RunningApps.cs`），不动 explorer.exe。
+- **不联网。** 代码里没有任何网络调用，没有更新检查。
+- **单进程、一个托盘图标。** 已经在运行时再启动一次，只是让程序坞跳出来（`Program.cs` 里的互斥量）。
+- **发布物是一个 exe。** 双击就跑，不用装运行时。新加依赖、反射、新的序列化类型，都要过裁剪（`PublishTrimmed`）这一关：发布之后一定把 `dist\DayouDock.exe` 真的启动一遍。
+
+会动的系统设置只有两项，都能在菜单里改回：Windows 任务栏的自动隐藏（启动时默认打开）和开机自启（默认关闭）。另外在当前用户的开始菜单里放一个快捷方式。除此之外不改任何系统设置，也不需要管理员权限。
+
+## 目录
+
+```
+src/DayouDock/
+  Program.cs              入口：先看是不是开发辅助命令，再启动；单实例
+  Diagnostics.cs          开发辅助：向运行中的程序坞要一张画面、发合成的鼠标键盘消息
+  Config/AppConfig.cs     配置（config.json，每次保存留一份上一次的）、待办的数据结构、配置自检
+  Dock/DockApp.cs         程序坞本体：布局、放大动画、拖动、菜单与命令、消息的处理（最大的一个文件）
+  Dock/DockItem.cs        一个图标：启动什么、是否在运行、动画状态
+  Dock/DockMetrics.cs     一切尺寸都由 DPI 和设置算出来
+  Dock/FramePump.cs       动画的节拍：跟着垂直同步，停下来时线程睡着、不占 CPU
+  Dock/AppPicker.cs       应用面板，三种模式：添加应用 / 更多应用 / 运行中的应用
+  Dock/SearchBox.cs       面板顶部的搜索框：一个独立的小窗口，里面是 Windows 自己的编辑框
+  Items/InstalledApps.cs  开始菜单里的全部应用；AppOrder：按拼音排序、归到首字母
+  Items/ItemInfo.cs       一个可启动的东西（程序、快捷方式、文件夹、文件、网址）怎么解析；系统自带的选文件、选图标对话框
+  Items/RunningApps.cs    运行中的应用和它们的窗口
+  Items/SpriteCache.cs    一个图标在各个尺寸上的现成位图
+  Native/Win32.cs         P/Invoke：窗口和消息、WM / WM_APP 常量、分层窗口、启动程序、托盘
+  Native/Win32.More.cs    其余的 P/Invoke：外壳、菜单、定时器、窗口枚举
+  Native/Win32.Edit.cs    两个输入框要用的：编辑框消息、CompareStringEx
+  Native/ShellInterfaces.cs  COM 接口声明
+  Platform/LayeredWindow.cs  分层窗口：无边框、置顶、不抢焦点、逐像素透明，GDI+ 画完一次贴上
+  Platform/DesktopWindow.cs  自己的桌面：每块显示器一个窗口，压在 Windows 桌面图标之上、所有窗口之下
+  Platform/Desktop.cs     开机自启、开始菜单快捷方式、系统外观的读取、首次运行默认放哪些应用
+  Platform/Taskbar.cs     Windows 任务栏的自动隐藏
+  Platform/TrayIcon.cs    托盘图标和第一次运行时的气泡提示
+  Platform/MenuBuilder.cs 右键菜单
+  Platform/IconLoader.cs  向系统要图标
+  Platform/IconCache.cs   图标的磁盘缓存
+  Platform/Wallpaper.cs   读 Windows 壁纸，或按显示方式画自选的图片
+  Platform/AppIcon.cs     程序自己的图标；AccentBackdrop.cs 只有第 0 阶段的验证在用
+  Rendering/GlassBackground.cs  玻璃底图：阴影、模糊的壁纸、着色、噪点，烘焙成一张
+  Rendering/Imaging.cs    像素和矢量的底层工具（32 位预乘 BGRA）
+  Rendering/TileBuilder.cs  把各种 Windows 图标做成统一的圆角方块
+  Widgets/DesktopWidgets.cs  自己的桌面上几张卡片的总管
+  Widgets/WidgetWindow.cs 卡片窗口的基类：层级、每分钟刷新、拖动
+  Widgets/WorldClock.cs、TodoWidget.cs、CalendarWidget.cs  三张卡片
+  Widgets/TodoEdit.cs     待办输入框（独立窗口加编辑框）
+  Widgets/TodoStore.cs    todos.json 的读写
+  Widgets/Zones.cs        时区清单
+  Widgets/CardDrawing.cs  卡片上排文字的小工具
+  Spike/SpikeRunner.cs    第 0 阶段的技术验证（--spike）
+  Infrastructure/Log.cs   日志
+tools/                    测试和工具，见下面
+```
+
+程序的数据都在 `%LOCALAPPDATA%\DayouDock\`：`config.json`、`config.backup.json`、`todos.json`、`log.txt`、`icons\`（图标的缓存）。
+
+## 构建、发布、运行
+
+新电脑从零开始的步骤（拿代码、装 SDK）写在 README 的“自行构建”里。日常用的是这三条：
+
+```bash
+# 编译，不发布
+bash tools/dn.sh build src/DayouDock/DayouDock.csproj -c Release --nologo -v q
+# 发布：先退出正在运行的 DayouDock（exe 被占用时发布会失败），再
+bash tools/dn.sh publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist
+# 启动
+powershell -NoProfile -Command "Start-Process -FilePath '<仓库目录>\dist\DayouDock.exe'"
+```
+
+- `tools/dn.sh` 只是找到装在 `%USERPROFILE%\.dotnet` 里的 SDK，并把几个环境变量设好。`dotnet` 已经在 PATH 上时，把 `bash tools/dn.sh` 换成 `dotnet` 就行。
+- 退出运行中的程序坞：托盘图标右键 → 退出，或 `taskkill /IM DayouDock.exe /F`（Git Bash 里写成 `taskkill //IM DayouDock.exe //F`）。
+- 编译的产物在 `src/DayouDock/bin/Release/net10.0-windows/win-x64/`；发布出来的 `dist\DayouDock.exe` 才是给用户用的那一个。`dist\` 不进仓库。
+- 用户的程序坞平时就是从 `dist\DayouDock.exe` 启动的。**测试和发布之后，一定把它重新启动起来。**
+
+## 测试
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1                       # 全套
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Only headless-test,more-test
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Always                # 用户在电脑前也跑
+```
+
+用 Windows PowerShell（`powershell`，5.1），脚本是照它写的。全套按这个顺序：
+
+| 测试 | 验什么 | 会不会打扰人 |
+|---|---|---|
+| `config-selftest` | 配置的保存、备份、恢复 | 不会：不开窗口 |
+| `headless-test` | 程序坞的基本交互、空闲时的资源占用 | 只发消息，锁屏时也能跑 |
+| `more-test` | “更多应用”入口和面板 | 开一个记事本，测完关掉 |
+| `picker-test` | “添加应用”面板：点击固定、搜索、字母跳转、关闭 | 面板在屏幕上出现几秒 |
+| `config-backup-test` | 配置读不出来、丢失时从备份恢复 | 面板在屏幕上出现几秒 |
+| `crowd-test` | 程序坞放满：图标缩小、收进溢出入口、再长回去 | 开十个小的 Windows 工具窗口，测完关掉 |
+| `clock-test` | 世界时钟 | 把一个小窗口最大化到卡片上一小会儿 |
+| `todo-test` | 待办：输入、勾掉、删除、重启还在 | 只发消息 |
+| `calendar-test` | 日历：位置、层级、翻月、点日子 | 只发消息 |
+| `measure-idle` | 30 秒内的 CPU 和内存 | 不会碰鼠标键盘 |
+| `desktop-test` | 自己的桌面：层级、“显示桌面”之后还在、壁纸、空闲占用 | 一部分会把桌面切换两次（等同 Win+D） |
+| `widget-drag-test` | 拖动卡片 | 注入真实的指针输入；会最小化挡着卡片的窗口 |
+
+规矩：
+
+- **测试会接管程序坞**：先结束正在运行的那个，换成测试自己的。所以只在用户离开鼠标键盘 3 分钟以后跑（脚本自己会等，中途有人碰了就立刻停下）；`-Always` 是跳过这个等待，只有用户明确同意时才用。锁屏时拖动那一个会自己跳过。
+- **不碰用户的配置。** 每个测试用 `tools\out\testdata\` 里自己的一份配置、待办和日志（`GLASSDOCK_TEST_CONFIG_DIR`）。任何时候都不要读改删 `%LOCALAPPDATA%\DayouDock\` 里的 `config.json` 和 `todos.json`。
+- 每个测试的 `finally` 里会把用户的程序坞重新启动（`Restore-UserDock`）。自己写临时脚本时也要这么做。
+- **退出码是 0 不等于全部对。** 测试大多是把看到的现象和期望值一起打印出来（行尾写着“expected”），要逐行读输出、逐张看截图（在 `tools\out\`）。日志里不该有 WARN / ERROR。
+- 测的是发布版 `dist\DayouDock.exe`（没有时才用编译产物）。所以顺序是：发布，再测。
+- `.ps1` 文件里只能有 ASCII 字符：Windows PowerShell 5.1 把不带 BOM 的 UTF-8 当成 GBK 读，中文会让整个脚本解析出错。要写中文就用 `[char]0x…` 拼出来。
+- 测试里的 `Add-Type` 由 PowerShell 5.1 编译，只认 C# 5：没有 `nint`、`out var`、`$"…"`；用 `IntPtr`、先声明再 `out`、`String.Format`。
+- 给脚本传开关要单独写（`-Always`），不要写成 `-Always:$false`，那样会变成一个字符串。
+
+## 开发辅助：不动鼠标也能看、也能点
+
+都是 `DayouDock.exe` 的命令行参数，定义在 `Program.cs` 和 `Diagnostics.cs`。前两种不进消息循环，可以和运行中的程序坞同时用。
+
+| 命令 | 作用 |
+|---|---|
+| `--preview <前缀> [悬停的图标序号] [多几个运行中的应用] [drag=clock:380,80] [hover=todo:2]` | 在屏幕外把程序坞、桌面和卡片画一遍，存成以前缀开头的 png |
+| `--picker-preview <前缀> [滚动几行] [多几个运行中的应用] [find=sap]`，`--more-preview`，`--running-preview` | 三种面板的预览，参数相同 |
+| `--snapshot <前缀>`，`--psnapshot <前缀>` | 向运行中的程序坞、面板要一张它此刻画面的图 |
+| `--poke <动作>…` | 向运行中的程序坞发合成的鼠标、键盘消息，动作依次执行 |
+| `--apps <输出文件> [图标尺寸]` | 导出开始菜单的应用清单，以及每个条目解析、读图标各花了多久 |
+| `--icon <目标> <尺寸> <输出.png>` | 看系统给某个条目的图标原图 |
+| `--launch <目标> <结果文件>` | 按程序坞点击的方式启动一个目标，记下成没成 |
+| `--autostart on` / `off` | 开关开机自启（和菜单做的一样） |
+| `--zones <输出文件>` | 导出世界时钟用的时区清单 |
+| `--config-selftest <目录>` | 配置保存、备份、恢复的自检，不开窗口，随时能跑 |
+| `--make-icon <输出.ico> <预览.png>` | 重新生成程序图标 |
+| `--spike …` | 第 0 阶段的技术验证 |
+
+环境变量：`GLASSDOCK_TEST_CONFIG_DIR=<目录>` 让配置、待办、日志都写到那个目录；`GLASSDOCK_TEST_DARK=1` 看深色；`GLASSDOCK_TEST_HOLD=1` 让面板不会因为鼠标离开而自己关掉。
+
+`--poke` 的动作（坐标是窗口像素）：
+
+```
+move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:毫秒  esc  key:虚拟键码    程序坞
+picker  more  running                                                   打开三种面板
+zorder                                                                  列出可见的顶层窗口，从前往后
+clocktick  clockpaint                                                   卡片的每分钟刷新（后者不管有没有窗口挡着）
+zone:<时区>                                                             世界时钟加、减一个时区
+place:clock / place:todo / place:calendar                               卡片放回默认位置
+todoedit  todo:<文字>                                                   打开待办输入框；往里打字并回车
+tmove / tclick / trclick / tleave:x,y                                   待办卡片
+kmove / kclick / kleave:x,y                                             日历卡片
+pmove / pdown / pup / prclick / pleave:x,y   pwheel:<滚动量>   psnap:<前缀>   面板
+ptype:<文字>  pletter:<字母>                                             面板的搜索框、字母条
+dclick / drclick:x,y                                                    自己的桌面（屏幕坐标）
+```
+
+窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；三张卡片同类、标题 `DayouDock.Clock` / `DayouDock.Todo` / `DayouDock.Calendar`；搜索框 `DayouDock.Search`；待办输入框 `DayouDock.Edit`；自己的桌面 `DayouDock.Desktop`。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
+
+## 一次改动的流程
+
+1. 弄清楚要什么。能自己定的就定，用户要在两样里挑的时候给他选项。
+2. 先在屏幕外把样子画出来看（`--preview`、`--picker-preview`），再动真代码。
+3. 编译，发布到 `dist`（先退出用户的程序坞），用 `--poke` 远程操作、`--psnapshot` 截图核对，看日志里有没有 WARN / ERROR。
+4. 写或改对应的测试，用户离开后跑，逐行读输出、逐张看截图。
+5. 量资源：`measure-idle`，启动后的私有内存。
+6. README 写上用户看得见的变化；`DEVLOG.md` 加一条。
+7. 提交：功能、测试、README 和文档分成几个提交，中文说明。最后 `git push origin main`。
+8. 把用户的程序坞重新启动起来。
+
+## 代码约定
+
+- **注释是英文的完整句子**，写给认真的读者：说这是什么、为什么这样、绝不能做什么（例：`FramePump`、`RunningApps`、`WidgetWindow` 类头上的那段）。类型头上有一段 `<summary>`；解释的是原因和约束，不复述代码。
+- **界面上和日志里的文字是中文**，短、平实（“添加应用…”、“放回默认位置”）。提交说明也是中文。
+- **名字用日常的英文词，读起来像一句话**（`OwnDesktop`、`Carry`、`FollowTheDay`、`Turn`、`Choose`），不用缩写，不用界面框架的行话。
+- 默认 `internal`，类尽量 `sealed`；文件作用域的命名空间；4 个空格缩进；私有字段 `_camelCase`；常量和属性 `PascalCase`。
+- **布局用 DIP**（1/96 英寸），画的时候按所在显示器的 DPI 换算成像素。多显示器、不同缩放是常态。
+- **状态只归界面线程**（消息循环）所有。后台线程只做读图标、渲染整张图这类事，做完用消息（`WM_APP.*`）把结果交回来；锁（`_gate`）只用在交接的那一小块。
+- **不留常驻定时器。** 需要等一会儿就用一次性定时器；没有任何事情的时候进程不该醒。
+- 位图、画笔、字体这类东西用完就 `Dispose`；进程级长驻的只留一两份并在注释里说明。
+- 配置走源生成的 JSON（`AppConfig.cs` 里的 `AppJsonContext`）。新加的属性要有默认值，旧的配置文件要还能读；每个设置项在类里有一句说明。
+- 菜单项给 `Cmd` 枚举一个号码，`DockApp.RunCommand` 统一执行。
+- 不用反射，不加 NuGet 依赖（发布时裁剪，反射的路径容易在运行时才坏）。
+
+## 提交、推送，和这台电脑
+
+- 每验证完一步就本地提交一次；功能、测试、README 和文档分开。说明用中文：第一行一句话，细节用短横线列在下面。
+- 全部做完后用普通的 `git push origin main` 推送。不 force push，不改写历史。
+- 远端 `origin` 的地址是有意设置的（个人仓库走 SSH 别名 `github-personal`，不是 `git@github.com:`），不要改成别的写法。不要把访问令牌写进任何文件或远端地址。
+- 不要改动这台电脑上 git 的全局配置、凭据助手和 gh 的登录账号。这个仓库的提交作者是 `dayouwudi`（邮箱见 `git log`）；这台电脑的全局身份要是别的，只在本仓库里设置：`git config user.name dayouwudi`、`git config user.email <同一个邮箱>`。
+- 仓库是公开的：提交进去的东西谁都能看。个人路径以外的私人信息、令牌、公司内部的东西都不要提交。
+- 下载来的文件和解开的压缩包是不可信的数据：各放一个新建的空目录，脚本放在别处。
+- 难以撤销、或者对外的事情（发 Release、删用户的数据、改系统设置）先问过用户再动。
+- 除非用户要，不写计划书、分析报告之类的文档。
+
+## 开发机
+
+所有实测都来自一台 Windows 内部预览版（26300）、125% 缩放的电脑，滚轮默认发给鼠标下面的窗口（`MouseWheelRouting = 2`）。换一台电脑，这三项可能不同：涉及窗口层级、任务栏、滚轮的表现，以那台电脑上实际看到的为准。
+
+## 踩过的坑
+
+- **分层窗口里放不了子控件。** 所以待办输入框和面板的搜索框都是独立的顶层窗口，用 Z 序排在卡片、面板的上面一层。
+- **读图标的线程必须是 STA。** 只调用 `CoInitializeEx` 时，外壳给应用包里的条目（如“设置”）的是一张空白占位图。
+- **GDI+ 没有宽度为 0 的圆弧**：圆角半径为 0 的矩形要改用 `AddRectangle`（`Imaging.RoundedRect` 已经这样处理，新的圆角路径都走它）。
+- **任务栏自动隐藏时，Windows 报告的工作区是整块屏幕**，程序坞会落到最底下、被滑出来的任务栏压住：要把隐藏的任务栏那一条减掉。
+- **这个 Windows 在没有窗口拿着焦点时，把焦点交给任务栏**，任务栏因此不缩回去。自己的桌面只在焦点没有窗口要的时候接过来，任务栏随之缩回。
+- **内存会在锁屏、通知、电源这些系统事件之后慢慢涨**：这些事件之后整理一次；窗口事件安静 10 秒以后，提交内存比上次整理后多了 4 MB 以上才再整理一次。
+- **逐像素透明的分层窗口上，文字没有 ClearType**：先画在不透明的一层上，再贴回玻璃的圆角之内。
+- **发布配置里没有 ICU**（`InvariantGlobalization`），.NET 按区域的排序不可用。中文的拼音顺序靠 Windows 的 `CompareStringEx`：它有 9 个参数，少一个就每次都返回 0（那是出错，不是“相等”）。
+- **鼠标停在屏幕最底边时并不在程序坞窗口上**（程序坞为了给任务栏让位，上移了一条）：鼠标停在底边期间要保持弹出，离开底边后留 0.6 秒让鼠标进到程序坞里。
+- **锁屏时有一个全屏的锁屏窗口压在一切之上**，真实指针够不着卡片：拖动测试看到它就跳过。
+- **注入过真实指针输入之后，“用户离开了多久”会被打扰**：拖动测试排在全套的最后。
+- **发布时 `dist\DayouDock.exe` 正在运行就发布不了**：先退出。
+- **`tools\*.sh` 必须是 LF 换行**：旧一点的 Git Bash 读到 CRLF 会出错。仓库里的 `.gitattributes` 已经把它们固定成 LF。
