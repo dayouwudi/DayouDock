@@ -40,6 +40,7 @@ public static class DragNative {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder name, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder text, int max);
 }
 '@
 [void][DragNative]::SetProcessDpiAwarenessContext([IntPtr](-4))   # screen coordinates in real pixels, as the dock sees them
@@ -65,6 +66,21 @@ function Toggle-Desktop { $shell = New-Object -ComObject Shell.Application; $she
 function Card-Reaches([string]$Name, [int]$X, [int]$Y) {
     $p = New-Object DragNative+POINT; $p.X = $X; $p.Y = $Y
     return [DragNative]::WindowFromPoint($p) -eq (Get-Card $Name)
+}
+# What the pointer would reach at x,y: the window's class and title (to say what stands over the cards).
+function Window-At([int]$X, [int]$Y) {
+    $p = New-Object DragNative+POINT; $p.X = $X; $p.Y = $Y
+    $h = [DragNative]::WindowFromPoint($p)
+    $c = New-Object System.Text.StringBuilder 128; $t = New-Object System.Text.StringBuilder 128
+    [void][DragNative]::GetClassNameW($h, $c, 128); [void][DragNative]::GetWindowTextW($h, $t, 128)
+    return "$c `"$t`""
+}
+# While the screen is locked, Windows lays a window of its lock screen over everything: the pointer reaches nothing.
+function Screen-IsLocked {
+    $p = New-Object DragNative+POINT; $p.X = 960; $p.Y = 540
+    $c = New-Object System.Text.StringBuilder 128
+    [void][DragNative]::GetClassNameW([DragNative]::WindowFromPoint($p), $c, 128)
+    return $c.ToString() -eq 'LockScreenBackstopFrame'
 }
 function Start-Dock([string]$json) {
     Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -104,6 +120,10 @@ function Pointer-IsMove {
 }
 $was = New-Object DragNative+POINT
 [void][DragNative]::GetCursorPos([ref]$was)
+if (Screen-IsLocked) {
+    "skipped: the screen is locked, and the pointer reaches nothing on the desktop until it is unlocked."
+    exit 0
+}
 
 $base = '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":48,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":true,"Pinned":[{"Target":"C:\\WINDOWS\\explorer.exe","Name":"Explorer"}]'
 $toggled = $false      # whether the test minimized the user's windows to reach the cards
@@ -120,11 +140,14 @@ try {
     $onTitle = Point-On 'clock' $titleInset
     $onField = Point-On 'todo' $fieldInset
     if (-not (Card-Reaches 'clock' $onTitle[0] $onTitle[1])) {
+        "   over the cards was: $(Window-At $onTitle[0] $onTitle[1])"
         Toggle-Desktop; $toggled = $true
         Start-Sleep -Milliseconds 2000
-        "   a window was over the cards: the other windows are minimized for this test (they come back at the end)"
+        "   the other windows are minimized for this test (they come back at the end)"
     }
+    $reaches = (Card-Reaches 'clock' $onTitle[0] $onTitle[1]) -and (Card-Reaches 'todo' $onField[0] $onField[1])
     "   the pointer reaches the clock: $(Card-Reaches 'clock' $onTitle[0] $onTitle[1]), the to-do list: $(Card-Reaches 'todo' $onField[0] $onField[1])   (expected: True, True)"
+    if (-not $reaches) { throw "the pointer cannot reach the cards: over the clock is $(Window-At $onTitle[0] $onTitle[1])" }
 
     # --- the pointer over a title, and over the line to type in
     Move-Pointer $onTitle[0] $onTitle[1]; Start-Sleep -Milliseconds 250

@@ -152,10 +152,8 @@ internal sealed class DesktopWidgets : IDisposable
     /// <summary>A card back to where the cards go by default (“放回默认位置”); the other is stacked around it as before.</summary>
     public void BackToTheDefault(string card)
     {
-        if (card == "clock") { if (_clock is null) return; _clock.Placed = null; }
-        else if (card == "todo") { if (_todo is null) return; _todo.Placed = null; }
-        else return;
-        Log.Info($"{card}: back to the default place");
+        if (card == "clock") _clock?.Placed = null;
+        else if (card == "todo") _todo?.Placed = null;
         Update();
     }
 

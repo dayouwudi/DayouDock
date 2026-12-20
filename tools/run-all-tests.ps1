@@ -15,7 +15,8 @@ $running = Get-Process DayouDock -ErrorAction SilentlyContinue | Select-Object -
 if ($running) { $userDock = $running.Path }
 $env:GLASSDOCK_USER_DOCK_EXE = $userDock
 "idle for $([int]((Get-IdleMs) / 1000)) s; the user's dock to put back: $userDock"
-$tests = 'config-selftest', 'headless-test', 'more-test', 'picker-test', 'config-backup-test', 'crowd-test', 'clock-test', 'todo-test', 'widget-drag-test', 'measure-idle', 'desktop-test'
+# The test of dragging the cards comes last: it injects real pointer input, which makes the next idle check believe the user came back.
+$tests = 'config-selftest', 'headless-test', 'more-test', 'picker-test', 'config-backup-test', 'crowd-test', 'clock-test', 'todo-test', 'measure-idle', 'desktop-test', 'widget-drag-test'
 # With "-File" a list comes as one word: "a,b" is two names.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Only.Count -gt 0) { $tests = @($tests | Where-Object { $Only -contains $_ }) }
