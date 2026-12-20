@@ -67,6 +67,20 @@ try {
     $added = @($after | Where-Object { $before -notcontains $_ })
     "pinned before: $($before.Count), after: $($after.Count); added by the click: $($added -join ' | ')"
 
+    # The search field: its own window lies above the sheet; what it says cuts the list down to the apps it is found in.
+    $field = [SheetNative]::FindWindowW('DayouDock.Search', 'DayouDock.Search')
+    "the search field is shown above the sheet: $($field -ne [IntPtr]::Zero -and [SheetNative]::IsWindowVisible($field))   (expected True)"
+    Invoke-Dock @('--poke', 'ptype:sap', 'wait:800', (& $p 'p7-search'))
+    $found = (Select-String -Path $log -Pattern "looking for 'sap': (\d+) of (\d+)" | Select-Object -Last 1)
+    "looking for 'sap': $($found.Line -replace '^.*app sheet: ', '')   (expected: some of all, on this machine)"
+    Invoke-Dock @('--poke', 'ptype:zzzzq', 'wait:600')
+    $found = (Select-String -Path $log -Pattern "looking for 'zzzzq': (\d+) of" | Select-Object -Last 1)
+    "looking for what no app has: $($found.Line -replace '^.*app sheet: ', '')   (expected: 0 of all)"
+    Invoke-Dock @('--poke', 'ptype:', 'wait:600', 'pletter:Q', 'wait:700', (& $p 'p8-letter-q'))
+    $jump = (Select-String -Path $log -Pattern "to the letter 'Q'" | Select-Object -Last 1)
+    "a letter of the index: $($jump.Line -replace '^.*app sheet: ', '')   (expected: the first app under Q, a scroll target above 0)"
+    Invoke-Dock @('--poke', 'ptype:', 'wait:400')
+
     Invoke-Dock @('--poke', 'prclick:20,20', 'wait:900')
     "sheet shown after a right-click: $(Test-SheetShown)   (expected False)"
 
