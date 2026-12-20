@@ -26,6 +26,47 @@ public sealed class DesktopSettings
     public WallpaperFit Fit { get; set; } = WallpaperFit.Fill;
 }
 
+public sealed class WorldClockSettings
+{
+    /// <summary>A card at the top right of our own desktop with the time in the zones shown.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Windows' ids of the zones shown, in the order they are shown. Until any was chosen (<see cref="ZonesChosen"/>
+    /// is false), this computer's own zone and a few common ones are shown instead.
+    /// </summary>
+    public List<string> Zones { get; set; } = new();
+
+    /// <summary>The zones were chosen, so an empty list means none. False in a configuration that never chose.</summary>
+    public bool ZonesChosen { get; set; }
+
+    /// <summary>A zone where it is night (22:00–07:00) is dimmed and has a moon.</summary>
+    public bool DimAtNight { get; set; } = true;
+}
+
+public sealed class TodoSettings
+{
+    /// <summary>A card at the top right of our own desktop with the to-do list (its items are kept in todos.json).</summary>
+    public bool Enabled { get; set; } = true;
+}
+
+/// <summary>One thing to do. Files written before a field existed may lack it: the defaults hold then.</summary>
+public sealed class TodoItem
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Text { get; set; } = "";
+    public bool Done { get; set; }
+    public DateTimeOffset Created { get; set; } = DateTimeOffset.Now;
+    /// <summary>When it was done. Done items are cleared the next day.</summary>
+    public DateTimeOffset? DoneAt { get; set; }
+}
+
+public sealed class TodoFile
+{
+    public int Version { get; set; } = 1;
+    public List<TodoItem> Items { get; set; } = new();
+}
+
 public sealed class PinnedItem
 {
     /// <summary>Path, shortcut, URL, or shell parsing name (shell:…, ms-settings:…) to launch.</summary>
@@ -52,6 +93,8 @@ public sealed partial class AppConfig
     public bool FirstRunDone { get; set; }
     public List<PinnedItem> Pinned { get; set; } = new();
     public DesktopSettings Desktop { get; set; } = new();
+    public WorldClockSettings WorldClock { get; set; } = new();
+    public TodoSettings Todo { get; set; } = new();
     /// <summary>The Windows taskbar hides until the pointer touches the bottom edge of the screen, leaving the screen to the dock.</summary>
     public bool HideTaskbar { get; set; } = true;
 
@@ -69,12 +112,16 @@ public sealed partial class AppConfig
     /// <summary>The log goes next to the configuration a test uses, so that a test may clear it without clearing the user's.</summary>
     public static string LogPath => TestFile("log.txt") ?? Path.Combine(DataDirectory, "log.txt");
 
+    /// <summary>The to-do list, kept in a file of its own: next to the configuration a test uses, never the user's.</summary>
+    public static string TodosPath => TestFile("todos.json") ?? Path.Combine(DataDirectory, "todos.json");
+
     private static string? TestFile(string name) =>
         Environment.GetEnvironmentVariable("GLASSDOCK_TEST_CONFIG_DIR") is { Length: > 0 } directory ? Path.Combine(Path.GetFullPath(directory), name) : null;
 
     /// <summary>Source-generated (de)serialization: no reflection, so trimming the executable stays safe.</summary>
     [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
     [JsonSerializable(typeof(AppConfig))]
+    [JsonSerializable(typeof(TodoFile))]
     internal sealed partial class AppJsonContext : JsonSerializerContext;
 
     /// <summary>

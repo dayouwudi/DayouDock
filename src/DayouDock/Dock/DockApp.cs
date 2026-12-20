@@ -10,6 +10,7 @@ using DayouDock.Items;
 using DayouDock.Native;
 using DayouDock.Platform;
 using DayouDock.Rendering;
+using DayouDock.Widgets;
 
 namespace DayouDock.Dock;
 
@@ -26,6 +27,10 @@ internal enum Cmd : uint
     DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
     HideTaskbar,
+    ClockToggle, ClockNight,
+    TodoToggle, TodoClearDone, TodoItemToggle, TodoItemDelete,
+    /// <summary>From here on: a time zone in the menu as it was shown (see <see cref="_zoneMenu"/>).</summary>
+    ClockZoneBase = 1000,
 }
 
 /// <summary>
@@ -110,6 +115,8 @@ internal sealed class DockApp : IDisposable
     private LayeredWindow? _sensor;
     private AppPicker? _picker;
     private readonly OwnDesktop _desktop;
+    private readonly DesktopWidgets _widgets;
+    private readonly List<string> _zoneMenu = new();   // the time zones the menu that is up lists, in its order
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
     private bool _exitRequested;
@@ -143,6 +150,7 @@ internal sealed class DockApp : IDisposable
         _window.Destroyed += () => Win32.PostQuitMessage(0);
         _pump = new FramePump(_window.Handle);
         _desktop = new OwnDesktop(_config) { MenuRequested = ShowDesktopMenu, PictureReleased = TrimSoon };
+        _widgets = new Widgets.DesktopWidgets(this, _config, _desktop);
     }
 
     public void Start()
@@ -585,6 +593,24 @@ internal sealed class DockApp : IDisposable
         _glassPosition = info.Position;
         _glassPlate = _g.Plate;
         Log.Info($"glass rebuilt in {clock.ElapsedMilliseconds} ms (wallpaper {rendered}, material {clock.ElapsedMilliseconds - rendered})");
+        _widgets.Update();   // the cards on our desktop are made of the same wallpaper: theirs is made again if it changed
+    }
+
+    /// <summary>What the cards on our desktop bake their glass from. When it changes, their pictures are made again.</summary>
+    internal object GlassKey => (_blurWallpaper, _blurPosition, _blurBackground, _blurArea, _style.Dark, _m.Dpi);
+
+    /// <summary>The screen the dock is on, the whole of it.</summary>
+    internal Rectangle MonitorArea => _monitorArea;
+
+    /// <summary>
+    /// The font of the times of the world clock: meant for figures at a size, from the family Windows uses for its
+    /// own clock, falling back to a plain semibold where that is not installed.
+    /// </summary>
+    internal Font CreateClockFont(float dipPoints)
+    {
+        string? family = HasFont("Segoe UI Variable Display") ? "Segoe UI Variable Display" : HasFont("Segoe UI Semibold") ? "Segoe UI Semibold" : null;
+        if (family is null) return CreateFont("0123456789", dipPoints, FontStyle.Bold);
+        return new Font(family, dipPoints * _m.Dpi * 72f / 96f, FontStyle.Regular, GraphicsUnit.Point);
     }
 
     /// <summary>Decodes and blurs the wallpaper of the whole monitor, unless the cached one is still the right picture.</summary>
@@ -805,7 +831,13 @@ internal sealed class DockApp : IDisposable
         if (msg == WM_APP.SystemChange) { OnSystemChange(); return 0; }
         if (msg == WM_APP.Scan) { _running.Scan(); return 0; }
         if (msg == WM_APP.Tray) { OnTray(wParam, lParam); return 0; }
-        if (msg == WM_APP.DesktopApply) { _desktop.Apply(); return 0; }
+        if (msg == WM_APP.DesktopApply) { ApplyDesktop(); return 0; }
+        // Development aid: the minute of the widgets on our desktop, now; wParam 1 paints even where a window covers them.
+        if (msg == WM_APP.WidgetTick) { Log.Info($"widget tick: {_widgets.Tick(wParam != 0)}"); return 0; }
+        if (msg == WM_APP.ZoneToggle) { Log.Info(_widgets.ToggleZone(_zoneToToggle)); return 0; }
+        // Development aid: open the box a to-do is typed in, as a click on its line does.
+        if (msg == WM_APP.TodoEdit) { Log.Info(_widgets.OpenTodoEdit()); return 0; }
+        if (msg == WM_APP.TodoType) { Log.Info(_widgets.TypeTodo(_todoToType)); return 0; }
         // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
         if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
@@ -834,6 +866,19 @@ internal sealed class DockApp : IDisposable
                     _snapshotPrefix = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
                     QueueSystemChange(SystemChange.Snapshot);
                 }
+                else if (Marshal.ReadIntPtr(lParam) == 2 && Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size) != 0)
+                {
+                    // Development aid: add a time zone to the world clock or take it out, as the menu does. From a posted
+                    // message, as the snapshot: it asks the shell for the wallpaper, which a sent message must not do.
+                    _zoneToToggle = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
+                    Win32.PostMessageW(_window.Handle, WM_APP.ZoneToggle, 0, 0);
+                }
+                else if (Marshal.ReadIntPtr(lParam) == 3 && Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size) != 0)
+                {
+                    // Development aid: type a to-do into the box and press Enter, as the keyboard would.
+                    _todoToType = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
+                    Win32.PostMessageW(_window.Handle, WM_APP.TodoType, 0, 0);
+                }
                 return 1;
             case WM.SETTINGCHANGE: QueueSystemChange(SystemChange.Settings); return 0;
             case WM.DISPLAYCHANGE:
@@ -852,6 +897,9 @@ internal sealed class DockApp : IDisposable
 
     private SystemChange _pendingChanges;
     private string _snapshotPrefix = "";
+    private string _zoneToToggle = "";   // the time zone a development aid asked to add or remove (see WM_COPYDATA)
+    private string _todoToType = "";     // what a development aid asked to type into the box a to-do is typed in
+    private Guid? _todoMenuItem;         // the to-do item the menu that is up is about
 
     private void QueueSystemChange(SystemChange change)
     {
@@ -875,7 +923,7 @@ internal sealed class DockApp : IDisposable
             if (changes.HasFlag(SystemChange.Display)) OnDisplayChange();
             else if (changes.HasFlag(SystemChange.Settings)) OnSettingChange();
             else if (changes.HasFlag(SystemChange.Theme)) RefreshTheme();
-            if (changes.HasFlag(SystemChange.Power)) { _desktop.Apply(); RebuildGlass(force: true); _pump.RequestFrame(); }   // the wallpaper often changes across a lock
+            if (changes.HasFlag(SystemChange.Power)) { ApplyDesktop(); RebuildGlass(force: true); _pump.RequestFrame(); }   // the wallpaper often changes across a lock
             if (changes.HasFlag(SystemChange.Snapshot) && _snapshotPrefix.Length > 0) SnapshotTo(_snapshotPrefix);
         }
         catch (Exception ex) { Log.Error(ex); }
@@ -1012,9 +1060,16 @@ internal sealed class DockApp : IDisposable
         RefreshTheme();
         ReadScreenMetrics();
         RefreshLayout();
-        _desktop.Apply();   // the wallpaper Windows shows may have changed
+        ApplyDesktop();   // the wallpaper Windows shows may have changed
         RebuildGlass();
         _pump.RequestFrame();
+    }
+
+    /// <summary>Our own desktop, and with it the cards lying on it, brought in line with the configuration.</summary>
+    private void ApplyDesktop()
+    {
+        _desktop.Apply();
+        _widgets.Apply();
     }
 
     private void RefreshTheme()
@@ -1035,7 +1090,7 @@ internal sealed class DockApp : IDisposable
         if (_moreEntry is { } more) RebuildSprites(more);
         _fontLatin?.Dispose(); _fontCjk?.Dispose(); _fontBadge?.Dispose(); _fontLatin = null; _fontCjk = null; _fontBadge = null;
         RefreshLayout();
-        _desktop.Apply();   // the monitors moved, or there are more of them now
+        ApplyDesktop();   // the monitors moved, or there are more of them now
         _pump.RequestFrame();
     }
 
@@ -1671,8 +1726,86 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.DesktopPersonalize, "个性化");
         menu.Separator();
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: true);
+        menu.Submenu("世界时钟", AppendClockMenu);
+        menu.Submenu("待办", AppendTodoMenu);
         menu.Submenu("设置", AppendSettings);
         RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
+
+    /// <summary>The menu of the to-do list: about one item when <paramref name="item"/> is one, else about the list.</summary>
+    internal void ShowTodoMenu(Point at, Guid? item)
+    {
+        using var menu = new MenuBuilder();
+        if (item is { } id && _widgets.Todo(id) is { } todo)
+        {
+            menu.Item(Cmd.TodoItemToggle, todo.Done ? "改回未完成" : "标记为已完成");
+            menu.Item(Cmd.TodoItemDelete, "删除这一项");
+            menu.Separator();
+        }
+        AppendTodoMenu(menu);
+        menu.Separator();
+        AppendSettings(menu);
+        _todoMenuItem = item;
+        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
+
+    private void AppendTodoMenu(MenuBuilder menu)
+    {
+        menu.Item(Cmd.TodoToggle, "显示待办", isChecked: _config.Todo.Enabled);
+        menu.Item(Cmd.TodoClearDone, "清除已完成的待办");
+    }
+
+    /// <summary>The menu of the world clock card. The card's window never takes the focus, so the dock's window hosts it.</summary>
+    internal void ShowClockMenu(Point at)
+    {
+        using var menu = new MenuBuilder();
+        AppendClockMenu(menu);
+        menu.Separator();
+        AppendSettings(menu);
+        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
+    }
+
+    /// <summary>Whether the clock shows, whether night is dimmed, and the zones: every time zone Windows knows, by part of the world.</summary>
+    private void AppendClockMenu(MenuBuilder menu)
+    {
+        WorldClockSettings clock = _config.WorldClock;
+        menu.Item(Cmd.ClockToggle, "显示世界时钟", isChecked: clock.Enabled);
+        menu.Item(Cmd.ClockNight, "夜间变灰（22:00–07:00）", isChecked: clock.DimAtNight);
+        _zoneMenu.Clear();
+        var shown = new HashSet<string>(Zones.Shown(_config), StringComparer.OrdinalIgnoreCase);
+        menu.Submenu("时区（点一下添加，再点一下移除）", groups =>
+        {
+            foreach ((string name, List<ZoneInfo> zones) in Zones.InRegions())
+            {
+                groups.Submenu(name, sub =>
+                {
+                    foreach (ZoneInfo zone in zones)
+                    {
+                        sub.Item((Cmd)((int)Cmd.ClockZoneBase + _zoneMenu.Count), Zones.MenuText(zone), isChecked: shown.Contains(zone.Id));
+                        _zoneMenu.Add(zone.Id);
+                    }
+                });
+            }
+        });
+    }
+
+    /// <summary>
+    /// Adds a zone to the world clock, or takes it out when it is shown. The first change makes the zones that were
+    /// shown so far the chosen ones, so that taking one out does not bring the defaults back.
+    /// </summary>
+    internal string ToggleClockZone(string id)
+    {
+        WorldClockSettings clock = _config.WorldClock;
+        if (!clock.ZonesChosen)
+        {
+            clock.Zones = Zones.Shown(_config);
+            clock.ZonesChosen = true;
+        }
+        if (!clock.Zones.Remove(id)) clock.Zones.Add(id);
+        clock.Enabled = true;
+        _config.Save();
+        ApplyDesktop();
+        return $"world clock: '{id}' {(clock.Zones.Contains(id) ? "added" : "removed")}; now {string.Join(", ", clock.Zones)}";
     }
 
     private void PickWallpaper()
@@ -1703,7 +1836,7 @@ internal sealed class DockApp : IDisposable
     /// <summary>What our own desktop shows changed: its windows are brought up to date, and the glass follows.</summary>
     private void DesktopChanged()
     {
-        _desktop.Apply();
+        ApplyDesktop();
         RebuildGlass(force: true);
         _pump.RequestFrame();
     }
@@ -1857,14 +1990,21 @@ internal sealed class DockApp : IDisposable
     /// <paramref name="windowBounds"/> on screen) gets the same wallpaper, tint and grain as the plate, plus a drop
     /// shadow into the margin around it. Cheap: the blurred wallpaper is cached.
     /// </summary>
-    internal Bitmap BuildSheet(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip)
+    internal Bitmap BuildSheet(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip) =>
+        Bake(windowBounds, sheet, cornerRadiusDip, shadowOpacity: 0.34f, shadowOffset: 12f, shadowBlur: 28f);
+
+    /// <summary>The same glass for a small card lying on our desktop (see WidgetWindow): a softer shadow close to it.</summary>
+    internal Bitmap BuildCard(Rectangle windowBounds, RectangleF card, float cornerRadiusDip) =>
+        Bake(windowBounds, card, cornerRadiusDip, shadowOpacity: 0.26f, shadowOffset: 4f, shadowBlur: 14f);
+
+    private Bitmap Bake(Rectangle windowBounds, RectangleF sheet, float cornerRadiusDip, float shadowOpacity, float shadowOffset, float shadowBlur)
     {
         EnsureWallpaper(CurrentWallpaper());
         var origin = new Point(
             (int)MathF.Round((windowBounds.X - _blurArea.X) * Quarter),
             (int)MathF.Round((windowBounds.Y - _blurArea.Y) * Quarter));
         return GlassBackground.Build(windowBounds.Size, sheet, _m.Dpi,
-            _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = 0.34f, ShadowOffset = 12f, ShadowBlur = 28f },
+            _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = shadowOpacity, ShadowOffset = shadowOffset, ShadowBlur = shadowBlur },
             _wallpaperBlur, Quarter, transparentFill: false, origin);
     }
 
@@ -1957,6 +2097,8 @@ internal sealed class DockApp : IDisposable
         menu.Separator();
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: _config.Desktop.Enabled);
         menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
+        menu.Submenu("世界时钟", AppendClockMenu);
+        menu.Submenu("待办", AppendTodoMenu);
         AppendSettings(menu);
         menu.Separator();
         menu.Item(Cmd.Exit, "退出 DayouDock");
@@ -2057,6 +2199,27 @@ internal sealed class DockApp : IDisposable
                 _config.HideTaskbar = hide;
                 _config.Save();
                 break;
+            case Cmd.ClockToggle:
+                _config.WorldClock.Enabled = !_config.WorldClock.Enabled;
+                _config.Save();
+                ApplyDesktop();
+                break;
+            case Cmd.ClockNight:
+                _config.WorldClock.DimAtNight = !_config.WorldClock.DimAtNight;
+                _config.Save();
+                _widgets.Apply();
+                break;
+            case Cmd zone when (int)zone >= (int)Cmd.ClockZoneBase && (int)zone - (int)Cmd.ClockZoneBase < _zoneMenu.Count:
+                ToggleClockZone(_zoneMenu[(int)zone - (int)Cmd.ClockZoneBase]);
+                break;
+            case Cmd.TodoToggle:
+                _config.Todo.Enabled = !_config.Todo.Enabled;
+                _config.Save();
+                ApplyDesktop();
+                break;
+            case Cmd.TodoClearDone: _widgets.ClearDoneTodos(); break;
+            case Cmd.TodoItemToggle when _todoMenuItem is { } todoId: _widgets.ToggleTodo(todoId); break;
+            case Cmd.TodoItemDelete when _todoMenuItem is { } deadId: _widgets.RemoveTodo(deadId); break;
             case Cmd.ItemShowInFolder when item is not null:
                 var sei = new SHELLEXECUTEINFO
                 {
@@ -2102,6 +2265,7 @@ internal sealed class DockApp : IDisposable
         _pump.Dispose();
         _picker?.Dispose();
         _sensor?.Dispose();
+        _widgets.Dispose();
         _desktop.Dispose();   // the Windows desktop is showing again from here on
         _window.Dispose();
     }
@@ -2125,6 +2289,7 @@ internal sealed class DockApp : IDisposable
             scene.Save(prefix + "-composite.png", ImageFormat.Png);
         }
         Log.Info($"snapshot written to {prefix}-composite.png");
+        _widgets.SavePictures(prefix);
     }
 
     /// <summary>
@@ -2174,6 +2339,9 @@ internal sealed class DockApp : IDisposable
         }
         UpdateMagnification();
         for (int i = 0; i < 90; i++) Step(1f / 60, _clock.Elapsed.TotalSeconds + i * 60);
+        // The cards on our desktop are drawn too (their windows stay hidden: see DesktopWidgets.Previewing).
+        _widgets.Previewing = true;
+        _widgets.Apply();
         SnapshotTo(path);
     }
 

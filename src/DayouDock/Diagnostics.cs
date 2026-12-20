@@ -42,6 +42,8 @@ internal static class Diagnostics
     /// Actions for the dock: move:x,y  down:x,y  up:x,y  rclick:x,y  leave  wait:ms  picker (open the add-apps sheet)
     /// more (open the more-apps sheet)  running (open the sheet of the running apps behind the overflow entry)
     /// zorder (print the visible top-level windows, front first).
+    /// clocktick (what the minute brings the cards on our desktop, now, said in the log)  clockpaint (the same, painted
+    /// even where a window covers them)  zone:<time zone> (add a zone to the world clock or take it out, as the menu does).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
     /// Coordinates are window pixels unless said otherwise.
@@ -78,6 +80,51 @@ internal static class Diagnostics
             if (verb == "picker") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, 0, 0); continue; }
             if (verb == "more") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.More, 0); continue; }
             if (verb == "running") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.Running, 0); continue; }
+            if (verb is "clocktick" or "clockpaint")
+            {
+                // The minute of the cards on our desktop, now; "clockpaint" paints even where a window covers them.
+                Win32.PostMessageW(hwnd, WM_APP.WidgetTick, verb == "clockpaint" ? 1 : 0, 0);
+                continue;
+            }
+            if (verb == "zone")
+            {
+                // Adds a time zone to the world clock or takes it out, as choosing it in the menu does ("zone:Tokyo Standard Time").
+                nint text = Marshal.StringToHGlobalUni(argument);
+                try
+                {
+                    var data = new COPYDATASTRUCT { dwData = 2, cbData = (argument.Length + 1) * 2, lpData = text };
+                    Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
+                }
+                finally { Marshal.FreeHGlobal(text); }
+                continue;
+            }
+            if (verb == "todoedit")
+            {
+                // Open the box a to-do is typed in, as a click on its line on the card does.
+                Win32.PostMessageW(hwnd, WM_APP.TodoEdit, 0, 0);
+                continue;
+            }
+            if (verb == "todo")
+            {
+                // Type a to-do into that box and press Enter, as the keyboard would ("todo:Buy milk").
+                nint text = Marshal.StringToHGlobalUni(argument);
+                try
+                {
+                    var data = new COPYDATASTRUCT { dwData = 3, cbData = (argument.Length + 1) * 2, lpData = text };
+                    Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
+                }
+                finally { Marshal.FreeHGlobal(text); }
+                continue;
+            }
+            if (verb is "tmove" or "tclick" or "trclick" or "tleave")
+            {
+                // The mouse actions, addressed to the card of the to-do list (which must be showing).
+                nint card = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Todo");
+                if (card == 0) return Fail("the to-do list is not showing.");
+                PostMouse(card, verb[1..] == "click" ? "down" : verb[1..], x, y, lParam);
+                if (verb == "tclick") PostMouse(card, "up", x, y, lParam);
+                continue;
+            }
             if (verb == "psnap")
             {
                 // Picture of the sheet, taken before the next action runs (so the sequence is not split by process start-up).

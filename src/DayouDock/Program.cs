@@ -99,6 +99,16 @@ internal static class Program
             Console.WriteLine($"icon written to {args[1]}, preview to {args[2]}");
             return 0;
         }
+        if (args.Length > 1 && args[0] == "--zones")
+        {
+            // Development aid: the time zones Windows knows as the world clock names them, one per line, to a file:
+            // "local<TAB>id" first, then "id<TAB>name<TAB>how Windows describes it<TAB>part of the world".
+            var lines = new List<string> { $"local\t{TimeZoneInfo.Local.Id}" };
+            foreach ((string name, List<Widgets.ZoneInfo> zones) in Widgets.Zones.InRegions())
+                lines.AddRange(zones.Select(zone => $"{zone.Id}\t{zone.Name}\t{zone.Place}\t{name}"));
+            File.WriteAllLines(args[1], lines);
+            return 0;
+        }
         if (args.Length > 1 && args[0] == "--config-selftest")
         {
             // Development aid: the saving of the configuration, its backup and the recovery from it, tried in a folder

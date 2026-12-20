@@ -143,10 +143,11 @@ internal static class WM
 {
     public const uint CREATE = 0x0001, DESTROY = 0x0002, QUERYENDSESSION = 0x0011, CLOSE = 0x0010, ERASEBKGND = 0x0014,
         SHOWWINDOW = 0x0018, SETTINGCHANGE = 0x001A, ACTIVATEAPP = 0x001C, ENDSESSION = 0x0016, GETMINMAXINFO = 0x0024,
-        SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047, ACTIVATE = 0x0006,
+        TIMEZONECHANGE = 0x001D, TIMECHANGE = 0x001E,
+        SETCURSOR = 0x0020, MOUSEACTIVATE = 0x0021, WINDOWPOSCHANGING = 0x0046, WINDOWPOSCHANGED = 0x0047, ACTIVATE = 0x0006, SETFOCUS = 0x0007,
         CONTEXTMENU = 0x007B, DISPLAYCHANGE = 0x007E, NCCREATE = 0x0081, NCACTIVATE = 0x0086, NCHITTEST = 0x0084,
         TIMER = 0x0113, COMMAND = 0x0111, SYSCOMMAND = 0x0112, MOUSEMOVE = 0x0200, LBUTTONDOWN = 0x0201, LBUTTONUP = 0x0202,
-        KEYDOWN = 0x0100, KEYUP = 0x0101, PAINT = 0x000F, SIZE = 0x0005,
+        KEYDOWN = 0x0100, KEYUP = 0x0101, CHAR = 0x0102, PAINT = 0x000F, SIZE = 0x0005,
         LBUTTONDBLCLK = 0x0203, RBUTTONDOWN = 0x0204, RBUTTONUP = 0x0205, MBUTTONDOWN = 0x0207, MBUTTONUP = 0x0208,
         MOUSEWHEEL = 0x020A, CAPTURECHANGED = 0x0215, ENTERSIZEMOVE = 0x0231, EXITSIZEMOVE = 0x0232,
         MOUSEHOVER = 0x02A1, NCMOUSELEAVE = 0x02A2, MOUSELEAVE = 0x02A3,
@@ -172,6 +173,10 @@ internal static class WM_APP
     public const uint DesktopPicture = 0x800C; // a desktop window's picture, rendered on a thread
     public const uint ShowDock = 0x800D;        // a second start of DayouDock: show the dock, as the tray menu does
     public const uint DesktopFocus = 0x800E;    // our desktop is to take the focus over from the Windows taskbar
+    public const uint WidgetTick = 0x800F;      // the minute of the widgets on our desktop, now (development aid)
+    public const uint ZoneToggle = 0x8010;      // add a time zone to the world clock or take it out (development aid)
+    public const uint TodoEdit = 0x8011;        // open the box a to-do is typed in (development aid)
+    public const uint TodoType = 0x8012;        // type a to-do into that box and press Enter (development aid)
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>
@@ -199,6 +204,7 @@ internal static partial class Win32
     public const uint GR_GDIOBJECTS = 0, GR_USEROBJECTS = 1;
     public const uint SRCCOPY = 0x00CC0020, CAPTUREBLT = 0x40000000;
     public const int GW_HWNDNEXT = 2;                      // the window below this one in the order of windows
+    public const int GW_HWNDPREV = 3;                     // the window above this one in the order of windows
     public const uint SC_MINIMIZE = 0xF020, SIZE_MINIMIZED = 1;
 
     public const int WCA_ACCENT_POLICY = 0x13;

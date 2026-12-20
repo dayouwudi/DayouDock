@@ -110,10 +110,15 @@ internal sealed unsafe class DesktopWindow : IDisposable
         DropPicture();
     }
 
-    /// <summary>Puts the window right above the Windows desktop, which is the very bottom of the order of windows.</summary>
+    /// <summary>
+    /// Puts the window right above the Windows desktop, which is the very bottom of the order of windows. Whatever
+    /// lies on this desktop goes to the very bottom first: this window then goes below it, and the Windows desktop
+    /// below that.
+    /// </summary>
     public void AssertOrder()
     {
         const uint flags = Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE;
+        OrderAsserted?.Invoke();
         _ordering = true;
         try
         {
@@ -124,6 +129,12 @@ internal sealed unsafe class DesktopWindow : IDisposable
         }
         finally { _ordering = false; }
     }
+
+    /// <summary>
+    /// This window is about to put itself at the very bottom (see <see cref="AssertOrder"/>): whatever lies on the
+    /// desktop takes the chance to go to the bottom before it, ending up right above it.
+    /// </summary>
+    internal Action? OrderAsserted;
 
     /// <summary>
     /// True when nothing that shows lies between this window and the Windows desktop below it. That is how it should
@@ -422,6 +433,10 @@ internal sealed class OwnDesktop : IDisposable
     public Action<Point>? MenuRequested { get; set; }
     /// <summary>One of the desktop's windows let go of its picture: the size of the monitor, once held.</summary>
     public Action? PictureReleased { get; set; }
+    /// <summary>A window came to the front or is being minimized: what lies on the desktop may be covered or uncovered.</summary>
+    public event Action? CoverMayHaveChanged;
+    /// <summary>One of the desktop's windows is about to put itself back in place: whatever lies on it goes first (see DesktopWindow.AssertOrder).</summary>
+    public event Action? OrderAsserted;
 
     private nint _lastForeground;   // the window that was in front before the taskbar was
     private long _lastTakeover;     // TickCount64 of the last try: the taskbar and the desktop must not trade the focus back and forth
@@ -459,6 +474,7 @@ internal sealed class OwnDesktop : IDisposable
                 {
                     MenuRequested = p => MenuRequested?.Invoke(p),
                     PictureReleased = () => PictureReleased?.Invoke(),
+                    OrderAsserted = () => OrderAsserted?.Invoke(),
                 };
                 Log.Info($"own desktop: a window for monitor {monitor.MonitorId} at {monitor.Monitor.Left},{monitor.Monitor.Top} {monitor.Monitor.Width}x{monitor.Monitor.Height}");
             }
@@ -497,6 +513,7 @@ internal sealed class OwnDesktop : IDisposable
 
     private void OnMinimizeStarted(nint hook, uint evt, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
+        CoverMayHaveChanged?.Invoke();
         // The window of the monitor the pointer is on asks for the focus; it takes it only if the focus turns out to
         // be free (that window was the last one in front), see DesktopWindow.AskForTheFocus.
         Win32.GetCursorPos(out POINT p);
@@ -521,6 +538,7 @@ internal sealed class OwnDesktop : IDisposable
         // The Windows desktop was brought to the front (the user showed the desktop, or Explorer started again).
         // Until the order is put right it sits above ours.
         if (hwnd == 0) return;
+        CoverMayHaveChanged?.Invoke();
         nint previous = _lastForeground;
         _lastForeground = hwnd;
         // The Windows desktop was brought to the front (the user showed the desktop, or Explorer started again).

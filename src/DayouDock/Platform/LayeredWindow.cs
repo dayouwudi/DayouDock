@@ -55,13 +55,15 @@ internal sealed unsafe class LayeredWindow : IDisposable
     public WindowMessageHandler? MessageHandler { get; set; }
     public Action? Destroyed { get; set; }
 
-    public LayeredWindow(int x, int y, int width, int height, string title = "")
+    /// <param name="title">Window caption. Not shown anywhere; it lets tools tell the dock window from its edge sensor.</param>
+    /// <param name="topmost">Above ordinary windows, as the dock is. A card on our own desktop is not (see WidgetWindow).</param>
+    public LayeredWindow(int x, int y, int width, int height, string title = "", bool topmost = true)
     {
         EnsureRegistered();
         _self = GCHandle.Alloc(this);
         _hdcScreen = Win32.GetDC(0);
         Handle = Win32.CreateWindowExW(
-            Win32.WS_EX_LAYERED | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_TOPMOST | Win32.WS_EX_NOACTIVATE,
+            Win32.WS_EX_LAYERED | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE | (topmost ? Win32.WS_EX_TOPMOST : 0),
             ClassName, title, Win32.WS_POPUP, x, y, width, height, 0, 0, s_instance, GCHandle.ToIntPtr(_self));
         if (Handle == 0)
         {

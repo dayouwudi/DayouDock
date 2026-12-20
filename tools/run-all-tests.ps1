@@ -15,7 +15,9 @@ $running = Get-Process DayouDock -ErrorAction SilentlyContinue | Select-Object -
 if ($running) { $userDock = $running.Path }
 $env:GLASSDOCK_USER_DOCK_EXE = $userDock
 "idle for $([int]((Get-IdleMs) / 1000)) s; the user's dock to put back: $userDock"
-$tests = 'config-selftest', 'headless-test', 'more-test', 'picker-test', 'config-backup-test', 'crowd-test', 'measure-idle', 'desktop-test'
+$tests = 'config-selftest', 'headless-test', 'more-test', 'picker-test', 'config-backup-test', 'crowd-test', 'clock-test', 'todo-test', 'measure-idle', 'desktop-test'
+# With "-File" a list comes as one word: "a,b" is two names.
+$Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Only.Count -gt 0) { $tests = @($tests | Where-Object { $Only -contains $_ }) }
 $failed = @()
 try {
