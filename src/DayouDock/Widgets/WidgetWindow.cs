@@ -130,8 +130,8 @@ internal abstract class WidgetWindow : IDisposable
     /// <summary>How wide the card is, in DIPs (0 when there is nothing to show).</summary>
     public float WidthDips => Measure()?.Width ?? 0;
 
-    /// <summary>Corner radius of the card, in DIPs.</summary>
-    protected virtual float Radius => 22f;
+    /// <summary>Corner radius of the card, in DIPs. Aligned with the delaware 20px card radius.</summary>
+    protected virtual float Radius => 20f;
 
     /// <summary>Draws what the card shows, over its glass.</summary>
     protected abstract void Draw(Graphics g);

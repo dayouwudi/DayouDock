@@ -79,10 +79,13 @@ internal static unsafe class GlassBackground
             g.FillRectangle(noise, bar);
         }
 
+        var sheenRect = new RectangleF(bar.X, bar.Top, bar.Width, bar.Height * 0.6f);
         using (var sheen = new LinearGradientBrush(
-            new RectangleF(bar.X, bar.Top, bar.Width, bar.Height * 0.6f),
+            sheenRect,
             Color.FromArgb(style.Sheen, Color.White), Color.FromArgb(0, Color.White), LinearGradientMode.Vertical))
-            g.FillRectangle(sheen, bar);
+        {
+            g.FillRectangle(sheen, sheenRect);
+        }
 
         // A 2px stroke clipped to the inside leaves a crisp 1px inner highlight all around.
         using (var ring = new Pen(Color.FromArgb(style.Highlight, Color.White), 2f)) g.DrawPath(ring, shape);
