@@ -10,12 +10,12 @@ namespace DayouDock.Widgets;
 /// The world clock: a card on our own desktop (at the top right of the screen unless it was carried elsewhere) with
 /// the time in the zones chosen (right-click), this computer's own first: two to a line, each with its city over a
 /// large time. A zone where it is night (22:00–07:00) is dimmed and has a moon; where it is not the same day as here,
-/// a small badge says so (昨天 / 明天).
+/// a small word at the end of the city line says so (昨天 / 明天).
 /// </summary>
 internal sealed class WorldClock : WidgetWindow
 {
     private const float PadX = 18, PadTop = 14, PadBottom = 18, HeaderH = 44, CellW = 120, CellH = 56, ColGap = 16, RowGap = 14;
-    private const float CityLineH = 18, BadgeH = 17, Moon = 12;
+    private const float CityLineH = 18, Moon = 12, MarkGap = 6;
     private const int NightFrom = 22, NightUntil = 7;
 
     private sealed record Row(ZoneInfo Zone, DateTimeOffset There, bool Night, int DaysFromHere);
@@ -99,7 +99,8 @@ internal sealed class WorldClock : WidgetWindow
         float s = Dock.Dpi;
         float cityLineH = CityLineH * s;
 
-        // The city, with a moon first where it is night, and a badge for another day at the end of the line.
+        // The city, with a moon first where it is night; where it is another day, the word for which day stands
+        // at the end of the line, quiet grey, no pill — on this card a word says more than a coloured badge ever did.
         float x = cell.Left;
         if (row.Night)
         {
@@ -108,20 +109,24 @@ internal sealed class WorldClock : WidgetWindow
             g.FillPath(moon, crescent);
             x += (Moon + 5) * s;
         }
-        string day = row.DaysFromHere < 0 ? "昨天" : "明天";
-        SizeF badge = row.DaysFromHere == 0 ? SizeF.Empty : new SizeF(g.BadgeWidth(day, _mark!, s), BadgeH * s);
-        float room = cell.Right - x - (badge.IsEmpty ? 0f : badge.Width + 6 * s);
+        string day = row.DaysFromHere == 0 ? "" : row.DaysFromHere < 0 ? "昨天" : "明天";
         Font cityFont = row.Zone.Name.Any(c => c >= 0x2E80) ? _cityCjk! : _cityLatin!;
-        using (var city = new SolidBrush(ink(row.Night ? (dark ? 150 : 138) : (dark ? 225 : 200))))
-            g.Clipped(row.Zone.Name, cityFont, city, new RectangleF(x, cell.Top, room, cityLineH));
-        if (!badge.IsEmpty)
+        // The word stands where the name ends, a little apart. Where the whole name would not fit beside it, the
+        // name gives way to its short form rather than to an ellipsis: "洛杉" says more than "洛…".
+        SizeF wordSize = day.Length == 0 ? SizeF.Empty : g.Measure(day, _mark!);
+        float room = cell.Right - x - (wordSize.IsEmpty ? 0f : wordSize.Width + MarkGap * s);
+        string name = row.Zone.Name;
+        if (!wordSize.IsEmpty && g.Measure(name, cityFont).Width > room)
         {
-            // Right after the city, a little apart.
-            float after = x + Math.Min(room, g.Measure(row.Zone.Name, cityFont).Width) + 6 * s;
-            var box = new RectangleF(after, cell.Top + (cityLineH - badge.Height) / 2, badge.Width, badge.Height);
-            using var fill = new SolidBrush(dark ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0));
-            using var text = new SolidBrush(ink(dark ? 205 : 150));
-            g.Badge(day, _mark!, text, fill, box);
+            string shortName = row.Zone.Short;
+            if (g.Measure(shortName, cityFont).Width <= room) name = shortName;
+        }
+        using (var city = new SolidBrush(ink(row.Night ? (dark ? 150 : 138) : (dark ? 225 : 200))))
+            g.Clipped(name, cityFont, city, new RectangleF(x, cell.Top, room, cityLineH));
+        if (!wordSize.IsEmpty)
+        {
+            using var mark = new SolidBrush(ink(row.Night ? (dark ? 150 : 130) : (dark ? 185 : 160)));
+            g.Line(day, _mark!, mark, cell.Right - wordSize.Width, cell.Top, cityLineH);
         }
 
         // The time, large.
@@ -174,7 +179,7 @@ internal sealed class WorldClock : WidgetWindow
         _fontDpi = Dock.Dpi;
         _date = Dock.CreateFont("周六", 13f);
         _mark = Dock.CreateFont("昨天", 11f);
-        _time = Dock.CreateClockFont(26f, semibold: true);
+        _time = Dock.CreateClockFont(24f, semibold: true);
         _cityCjk = Dock.CreateFont("北京", 13f);
         _cityLatin = Dock.CreateFont("New York", 13f);
     }

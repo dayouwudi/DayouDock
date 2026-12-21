@@ -161,7 +161,6 @@ internal sealed class DockApp : IDisposable
         Win32.RegisterShellHookWindow(_window.Handle);
         _style = CurrentStyle();
         _hasVariableFont = HasFont("Segoe UI Variable Text");
-        _accent = ReadAccent();
         double tFonts = Log.MsSinceStart();
         Log.Info($"startup: {tFonts:F0} ms after the font check");
 
@@ -241,43 +240,31 @@ internal sealed class DockApp : IDisposable
         catch (ArgumentException) { return false; }
     }
 
-    private static Color _accent = Color.FromArgb(0, 120, 212);
+    /// <summary>The one brand red (delaware's primary red, 5.7:1 on white). The cards' accents all come from this,
+    /// never from the Windows theme: a muddy theme colour made the cards look dirty, and the brand is fixed.</summary>
+    private static readonly Color BrandRed = Color.FromArgb(0xC4, 0x28, 0x28);
 
     /// <summary>
-    /// The colour Windows is dressed in (chosen in its settings; Windows' own blue when none can be read), made to
-    /// show on the cards: deep on a light card, lighter on a dark one. White shows well on it. The tick of a to-do
-    /// item that is done is this colour.
+    /// The brand red made to show on the cards: deep on a light card, lighter on a dark one. White shows well on
+    /// it. The tick of a to-do item that is done, today's disc, the plus of the line to type in are this colour.
     /// </summary>
     internal Color Accent
     {
         get
         {
             // Deep on a light card, and on a dark one not lighter than this (white must show on it).
-            float l = Luminance(_accent);
+            float l = Luminance(BrandRed);
             float target = _style.Dark ? 0.52f : 0.36f;
-            if (_style.Dark ? l >= target - 0.06f && l <= target + 0.06f : l <= target) return _accent;
+            if (_style.Dark ? l >= target - 0.06f && l <= target + 0.06f : l <= target) return BrandRed;
             bool lift = _style.Dark && l < target;
             // Mixed with white or with black until it is as light as that (how far is one step, as lightness is linear in the mix).
             float t = lift ? (target - l) / (1f - l) : 1f - target / l;
             int Mix(int channel) => (int)MathF.Round(lift ? channel + (255 - channel) * t : channel * (1f - t));
-            return Color.FromArgb(Mix(_accent.R), Mix(_accent.G), Mix(_accent.B));
+            return Color.FromArgb(Mix(BrandRed.R), Mix(BrandRed.G), Mix(BrandRed.B));
         }
     }
 
     private static float Luminance(Color c) => (0.299f * c.R + 0.587f * c.G + 0.114f * c.B) / 255f;
-
-    /// <summary>The accent colour out of the registry, in the 0xAARRGGBB form the DWM keeps it; Windows' blue when it cannot be read.</summary>
-    private static Color ReadAccent()
-    {
-        try
-        {
-            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
-            if (key?.GetValue("AccentColor") is int argb && (uint)argb >> 24 != 0)
-                return Color.FromArgb(255, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
-        }
-        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException) { Log.Warn($"the accent colour could not be read: {ex.Message}"); }
-        return Color.FromArgb(0, 120, 212);
-    }
 
     private void ReadScreenMetrics()
     {

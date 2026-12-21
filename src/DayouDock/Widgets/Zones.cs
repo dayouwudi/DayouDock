@@ -11,9 +11,16 @@ namespace DayouDock.Widgets;
 internal sealed record ZoneInfo(string Id, TimeSpan Offset, string Name, string Place, TimeZoneInfo Zone)
 {
     private string? _offsetText;
+    private string? _short;
 
     /// <summary>"UTC+08:00", "UTC−05:00", "UTC+05:30": the way Windows writes it, with a true minus.</summary>
     public string OffsetText => _offsetText ??= "UTC" + FormatOffset(Offset);
+
+    /// <summary>
+    /// Two characters at most of <see cref="Name"/>: what the card falls back to when the whole name does not fit
+    /// beside the 昨天 / 明天 word ("洛杉矶" → "洛杉"). An English name keeps its first word ("Reykjavik").
+    /// </summary>
+    public string Short => _short ??= Name.Length <= 2 ? Name : Name.Any(c => c >= 0x2E80) ? Name[..2] : Name.Split(' ')[0];
 
     private static string FormatOffset(TimeSpan offset)
     {
@@ -110,8 +117,10 @@ internal static class Zones
 
     private static string NameOf(string id, string place)
     {
-        foreach ((string known, string chinese, string english) in KnownBy)
-            if (string.Equals(known, id, StringComparison.OrdinalIgnoreCase)) return place.Any(c => c >= 0x2E80) ? chinese : english;
+        foreach ((string known, string chinese, string _) in KnownBy)
+            // The cards and the menu speak Chinese whatever Windows speaks — and the cell was measured for the
+            // Chinese city: an English name (Los Angeles) does not fit it.
+            if (string.Equals(known, id, StringComparison.OrdinalIgnoreCase)) return chinese;
         // A list of cities: the first. Anything else is its own name.
         int comma = place.IndexOfAny(new[] { ',', '，' });
         return comma < 0 ? place : place[..comma].Trim();

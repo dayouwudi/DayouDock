@@ -8,8 +8,9 @@ namespace DayouDock.Widgets;
 
 /// <summary>
 /// The calendar: a card on our own desktop (in a column of its own to the left of the others, unless it was carried
-/// elsewhere) with a month — today on a disc of the accent colour, a day clicked ringed. ‹ and › turn the month,
-/// 今天 comes back to it. It is of this computer's clock alone: nothing is read from anywhere.
+/// elsewhere) with a month — the month's name at the head of the card, and at its end the way back to today in the
+/// brand red, then the two arrows that turn the month. Today stands on a disc of that red, a day clicked ringed.
+/// It is of this computer's clock alone: nothing is read from anywhere.
 /// </summary>
 internal sealed class CalendarWidget : WidgetWindow
 {
@@ -19,6 +20,9 @@ internal sealed class CalendarWidget : WidgetWindow
     private const int GridDays = 42;
     // What is under the pointer, as HitTest tells it.
     private const int Nothing = -1, Today = 0, Back = 1, Forward = 2, Day = 100;
+    // The head of the card, in DIPs: the month's name at the left, then the way back to today, then the two arrows.
+    // The month's name is 14 DIP and measured 137 wide; the today button starts clear of it and ends clear of the arrows.
+    private const float TodayLeft = Width - PadX - 106, TodayRight = Width - PadX - 52;
 
     private DateTime _today, _month, _selected;   // the day that is today; the month shown; the day chosen (today, unless clicked)
     private int _hover = Nothing;
@@ -87,7 +91,7 @@ internal sealed class CalendarWidget : WidgetWindow
         if (y < HeaderH)
         {
             if (y < 10 || y > 36) return Nothing;                 // the title: carried from here
-            if (x < PadX + 36) return Today;
+            if (x >= TodayLeft && x < Width - PadX - 48) return Today;
             if (x > Width - PadX - 48) return x > Width - PadX - 24 ? Forward : Back;
             return Nothing;
         }
@@ -161,13 +165,24 @@ internal sealed class CalendarWidget : WidgetWindow
         var card = new RectangleF(Card.X, Card.Y, Card.Width, Card.Height);
         float right = card.Right - PadX * s;
 
-        // The title line: back to today on the left, the month in the middle, a month back and a month forward on the right.
+        // The title line: the month's name at the left; at the end, the way back to today, then the two arrows.
         float lineH = HeaderH * s, middle = card.Top + lineH / 2;
-        using (var ink = new SolidBrush(_hover == Today ? Dock.Accent : Ink(dark ? 185 : 150)))
-            g.Line("今天", _small!, ink, card.Left + PadX * s, card.Top, lineH);
         string title = $"{_month.Year}年{_month.Month}月";
-        using (var ink = new SolidBrush(Ink(dark ? 242 : 232)))
-            Centred(g, title, _title!, ink, card.Left + card.Width / 2, card.Top, lineH);
+        using (var ink = new SolidBrush(Ink(dark ? 242 : 225)))
+            g.Line(title, _title!, ink, card.Left + PadX * s, card.Top, lineH);
+        // The one action of this head, and the only colour that speaks here: back to today, in the brand red.
+        {
+            SizeF size = g.Measure("今天", _small!);
+            float x = card.Left + TodayRight * s - size.Width, y = card.Top + (lineH - size.Height) / 2;
+            if (_hover == Today)
+            {
+                using var light = new SolidBrush(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(96, 255, 255, 255));
+                using var shape = Imaging.RoundedRect(new RectangleF(x - 7 * s, y - 3 * s, size.Width + 14 * s, size.Height + 6 * s), (size.Height + 6 * s) / 2);
+                g.FillPath(light, shape);
+            }
+            using var red = new SolidBrush(Dock.Accent);
+            g.Draw("今天", _small!, red, x, y);
+        }
         foreach ((int which, float x) in new[] { (Back, right - 36 * s), (Forward, right - 12 * s) })
         {
             if (_hover == which)
@@ -180,10 +195,10 @@ internal sealed class CalendarWidget : WidgetWindow
             g.DrawLines(pen, new[] { new PointF(x - way * 2.5f * s, middle - 4.5f * s), new PointF(x + way * 3f * s, middle), new PointF(x - way * 2.5f * s, middle + 4.5f * s) });
         }
 
-        // The days of the week, Monday first.
+        // The days of the week, Monday first, in the quiet grey of second words.
         for (int i = 0; i < 7; i++)
         {
-            using var ink = new SolidBrush(Ink(dark ? 165 : 135));
+            using var ink = new SolidBrush(Ink(dark ? 175 : 160));
             Centred(g, "一二三四五六日"[i].ToString(), _weekday!, ink, card.Left + (GridLeft + (i + 0.5f) * ColW) * s, card.Top + HeaderH * s, WeekdayH * s);
         }
 
@@ -207,10 +222,11 @@ internal sealed class CalendarWidget : WidgetWindow
             }
             else if (chosen)
             {
-                using var ring = new Pen(Ink(dark ? 215 : 165), 1.5f * s);
+                // The chosen day: ringed in the same red as today's disc, so the two say one thing — this day matters.
+                using var ring = new Pen(Dock.Accent, 1.5f * s);
                 g.DrawEllipse(ring, cx - 12.5f * s, cy - 12.5f * s, 25 * s, 25 * s);
             }
-            using (var ink = new SolidBrush(isToday ? Color.White : Ink(ofTheMonth ? (dark ? 240 : 215) : (dark ? 125 : 105))))
+            using (var ink = new SolidBrush(isToday ? Color.White : Ink(ofTheMonth ? (dark ? 240 : 215) : (dark ? 150 : 140))))
                 Centred(g, date.Day.ToString(CultureInfo.InvariantCulture), _day!, ink, cx, cy - 9 * s, 18 * s);
         }
 
