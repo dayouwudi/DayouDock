@@ -40,7 +40,9 @@ internal sealed class AppPicker : IDisposable
     private const float IndexW = 22f;                      // the strip of letters at the right of the adding sheet
     private const float SearchX = 100f, SearchW = 300f, SearchH = 32f, SearchRadius = 10f;   // the search field, from the sheet's left edge
     private const float FadeTau = 0.05f, ScrollTau = 0.07f, PopSeconds = 0.34f, DockGap = 14f;
-    private const int CloseGraceMs = 450, CatalogLifetimeMs = 5 * 60 * 1000, BatchEntries = 8, BatchMs = 60, DragThreshold = 6;
+    // DragThreshold is in DIPs: a hand jitters the same on every screen, and 6 pixels are 4 DIPs at 150 %, which made
+    // a click on the close button or a letter read as the start of a drag (nothing happened until it was clicked again).
+    private const int CloseGraceMs = 450, CatalogLifetimeMs = 5 * 60 * 1000, BatchEntries = 8, BatchMs = 60, DragThreshold = 8;
     // A tile is small, and the shell answers far faster for a 96-px icon than for the 256-px one the dock wants.
     private const int SmallTilePx = 80, SmallIconAsk = 96, SmallMaster = 128;
 
@@ -780,10 +782,18 @@ internal sealed class AppPicker : IDisposable
             case WM.LBUTTONUP:
                 if (_dragging)
                 {
+                    bool click = !_dragMoved;   // read before the capture goes: that resets it (see WM.CAPTURECHANGED)
                     _dragging = false;
                     Win32.ReleaseCapture();
-                    if (!_dragMoved) Pick(LayeredWindow.MousePoint(lParam));
+                    if (click) Pick(LayeredWindow.MousePoint(lParam));
                 }
+                return 0;
+            case WM.CAPTURECHANGED:
+                // The letting go is taken from the sheet (another window of ours took the pointer, say): the press is
+                // over, and is not a click. Without this the sheet kept believing the button was down, and every click
+                // that followed only ended that press.
+                _dragging = false;
+                _dragMoved = false;
                 return 0;
             case WM.RBUTTONUP:
                 // On a tile the button means something; anywhere else it closes the sheet.
@@ -820,15 +830,20 @@ internal sealed class AppPicker : IDisposable
         Win32.KillTimer(_window.Handle, (nint)TimerId.Close);
         if (_dragging)
         {
-            int travel = _dragStartY - p.Y;
-            if (Math.Abs(travel) >= DragThreshold) _dragMoved = true;
-            if (_dragMoved)
+            // The button let go without the sheet being told (a menu took the release, say): the press is over, and no click.
+            if (!button) { _dragging = false; Win32.ReleaseCapture(); }
+            else
             {
-                _scroll = _scrollTarget = Math.Clamp(_dragStartScroll + travel, 0, MaxScroll);
-                TrackFocus();
-                if (_open && !_closing) Render();
+                int travel = _dragStartY - p.Y;
+                if (Math.Abs(travel) >= DragThreshold * _dpi) _dragMoved = true;
+                if (_dragMoved)
+                {
+                    _scroll = _scrollTarget = Math.Clamp(_dragStartScroll + travel, 0, MaxScroll);
+                    TrackFocus();
+                    if (_open && !_closing) Render();
+                }
+                return;
             }
-            return;
         }
         int hover = button ? -1 : HitTest(p);
         int letter = hover < 0 ? LetterAt(p) : -1;
