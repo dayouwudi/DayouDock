@@ -41,7 +41,7 @@ src/DayouDock/
   Dock/FramePump.cs       动画的节拍：跟着垂直同步，停下来时线程睡着、不占 CPU
   Dock/AppPicker.cs       应用面板，三种模式：添加应用 / 更多应用 / 运行中的应用
   Dock/SearchBox.cs       面板顶部的搜索框：一个独立的小窗口，里面是 Windows 自己的编辑框
-  Dock/EdgeStrip.cs       程序坞收起来时贴着屏幕边的一条感应带：平时什么也看不见，鼠标贴上去停一下程序坞就出来
+  Dock/EdgeStrip.cs       程序坞收起来时贴着屏幕边的一条感应带：平时什么也看不见，鼠标贴上去停一下程序坞就出来；程序坞为指针露着时带子一直长到程序坞底下
   Items/InstalledApps.cs  开始菜单里的全部应用；AppOrder：按拼音排序、归到首字母
   Items/ItemInfo.cs       一个可启动的东西（程序、快捷方式、文件夹、文件、网址）怎么解析；系统自带的选文件、选图标对话框
   Items/RunningApps.cs    运行中的应用和它们的窗口；一张“哪个进程是谁启动的”的表
@@ -108,10 +108,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 |---|---|---|
 | `config-selftest` | 配置的保存、备份、恢复 | 不会：不开窗口 |
 | `headless-test` | 程序坞的基本交互、空闲时的资源占用 | 只发消息，锁屏时也能跑 |
-| `edge-test` | 贴边的感应带：程序坞收起后在、和程序坞一样长、贴着屏幕底边、指针碰得到却看不见（整张图最大 alpha 1）、发消息碰和点都不叫出、真指针贴上去停一下程序坞出来且任务栏不滑出、带的左端（原先一半宽度盖不到的地方）也一样叫出、带外 60 px 的底边不叫出、一直贴着不缩回、从带里走进程序坞不缩回、快速划过不触发、空闲不占 CPU | 叫出程序坞要把指针真的挪过去再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
+| `edge-test` | 贴边的感应带：程序坞收起后在、和程序坞一样长、贴着屏幕底边、指针碰得到却看不见（整张图最大 alpha 1）、发消息碰和点都不叫出、真指针贴上去停一下程序坞出来且任务栏不滑出、出来之后带子长到程序坞窗口底下（中间没有指针够不着的空隙）、带的左端（原先一半宽度盖不到的地方）也一样叫出、带外 60 px 的底边不叫出、一直贴着不缩回、从带里走进程序坞不缩回、快速划过不触发、空闲不占 CPU | 叫出程序坞要把指针真的挪过去再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
 | `more-test` | “更多应用”入口和面板 | 开一个记事本，测完关掉 |
-| `switch-test` | 切换到多窗口的应用：两个窗口一大一小都最小化时点图标出来的是大的、小的那个刚才在前也一样；两个都大时最后在前面的出来 | 开两个字符映射表，测完关掉 |
-| `tie-test` | 启动器（批处理）带起来的窗口归到启动器的图标下：学到、再点切换而不是再开一个、菜单里忘掉 | 开一个字符映射表，测完关掉 |
+| `switch-test` | 切换到多窗口的应用：两个窗口一大一小都最小化时点图标出来的是大的、小的那个刚才在前也一样；两个都大时最后在前面的出来（锁屏时只能看“对的那个还原了”，“在前面”要用户回来后再跑） | 开两个字符映射表，测完关掉 |
+| `tie-test` | 启动器（批处理）带起来的窗口归到启动器的图标下：学到（这台机的默认终端是 Windows Terminal，承载批处理的那扇终端窗口也归进去）、再点切换而不是再开一个、菜单里忘掉、忘掉后再点开第二份 | 开一个字符映射表，测完关掉 |
 | `picker-test` | “添加应用”面板：点击固定、搜索、字母跳转、关闭 | 面板在屏幕上出现几秒 |
 | `config-backup-test` | 配置读不出来、丢失时从备份恢复 | 面板在屏幕上出现几秒 |
 | `crowd-test` | 程序坞放满：图标缩小、收进溢出入口、再长回去 | 开十个小的 Windows 工具窗口，测完关掉 |
@@ -131,6 +131,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 - `.ps1` 文件里只能有 ASCII 字符：Windows PowerShell 5.1 把不带 BOM 的 UTF-8 当成 GBK 读，中文会让整个脚本解析出错。要写中文就用 `[char]0x…` 拼出来。
 - 测试里的 `Add-Type` 由 PowerShell 5.1 编译，只认 C# 5：没有 `nint`、`out var`、`$"…"`；用 `IntPtr`、先声明再 `out`、`String.Format`。
 - 给脚本传开关要单独写（`-Always`），不要写成 `-Always:$false`，那样会变成一个字符串。
+- **测试里算程序坞图标的坐标，要按程序坞日志里的缩放（`ready in … dpi 1.5`）把 DIP 换成像素，并且先 `SetThreadDpiAwarenessContext(-4)` 再 `GetWindowRect`**（2026-12-21 晚，more-test 和 tie-test 在 150% 下点空了）：不声明 DPI 感知的 PowerShell 进程拿到的是逻辑坐标（小 1.5 倍），`more-test` 原先还把 125% 的像素写死了。几何：阴影 20 + 面板侧边 22 + 每个图标 64 + 间距 11 DIP，图标行的中心离窗口底边 **62 DIP**（阴影 20 + 面板内边 10 + 半个图标 32；看 `tie-test` 的 `Icon-Point`）。注意放大 1.6 时窗口比 1.0 高出一截（给气泡留的），所以要从窗口底边往上量，不能写死 y。
+- **放大开着的时候，别用一连串合成的 `move` 去扫图标在哪**（2026-12-21 晚，switch-test 第一版这么找）：每次 move 先把图标放大、推开邻居，Windows 随即补发一个真的 `WM_MOUSELEAVE`（指针不在窗口上），动画往回走还没归位，下一次 move 就落到右边一格——扫出来的全是错位。要么按几何算坐标，要么测试配置里把 `Magnification` 设成 1.0（没有动画，命中稳定）。
+- **锁屏时 `SetForegroundWindow` 不被认**（锁屏窗口占着前台）：switch-test 的“哪个窗口在前面”锁屏下验不了，只能看日志里 `restored True` 和两个窗口的最小化状态；用户回来后再跑一次。
+- **右键菜单只认发进来的 DOWN 键**：`--poke key:` 发给程序坞窗口的 END、以及没有高亮时的 UP 都被菜单忽略，DOWN 从第一行起逐行走。菜单有几行看状态（有窗口时多“关闭窗口”，不止一个窗口时多“切换到窗口…”），所以 `tie-test` 按被归的程序数数行数（6 或 7 次 DOWN）。
+- **自己写临时脚本时，启动程序坞之前先设 `GLASSDOCK_TEST_CONFIG_DIR`**：忘了设，脚本点的是用户自己的程序坞和配置（2026-12-21 晚踩过一次，幸好点在图标上方的空白处）。启动后看一眼日志里 `mode Always` 之类的测试配置字样再动手。
 
 ## 开发辅助：不动鼠标也能看、也能点
 
@@ -168,7 +173,7 @@ ptype:<文字>  pletter:<字母>                                             面
 dclick / drclick:x,y                                                    自己的桌面（屏幕坐标）
 ```
 
-窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；两张卡片同类、标题 `DayouDock.Clock` / `DayouDock.Calendar`；搜索框 `DayouDock.Search`；自己的桌面 `DayouDock.Desktop`；贴边的感应带 `DayouDock.Edge`（只在程序坞收起来或为指针露出时存在；窗口和它的图都看不见，只有指针碰得到）。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
+窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；两张卡片同类、标题 `DayouDock.clock` / `DayouDock.calendar`（小写，`WidgetWindow.Name`）；搜索框是类 `DayouDock.Search`；自己的桌面是类 `DayouDock.Desktop`；贴边的感应带同类 `DayouDock.LayeredWindow`、标题 `DayouDock.Edge`（只在程序坞收起来或为指针露出时存在；窗口和它的图都看不见，只有指针碰得到）。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
 
 ## 一次改动的流程
 
@@ -222,6 +227,7 @@ dclick / drclick:x,y                                                    自己�
 - **逐像素透明的分层窗口上，文字没有 ClearType**：先画在不透明的一层上，再贴回玻璃的圆角之内。
 - **发布配置里没有 ICU**（`InvariantGlobalization`），.NET 按区域的排序不可用。中文的拼音顺序靠 Windows 的 `CompareStringEx`：它有 9 个参数，少一个就每次都返回 0（那是出错，不是“相等”）。
 - **程序坞收起来后，鼠标停在屏幕最底边并不在程序坞窗口上**（程序坞为了给任务栏让位，上移了一条），整条底边的感应条又会把任务栏一起叫出来、还得定时看指针位置。所以唤出走贴边的感应带（`Dock/EdgeStrip.cs`，2026-12-21 傍晚定稿，之前半天走过弯路：先是右下角的 d 圆钮，再是默认藏起的角落感应区——用户嫌“多了一个步骤”，改回贴边即出）：它是一个独立的分层窗口，贴着屏幕的底边、在程序坞正下方，长 = 程序坞玻璃底的整个宽度（最少 240 DIP；16:52 用户定下的分法：程序坞的范围内碰到底边只出程序坞，范围之外的底边留给 Windows 任务栏），厚 4 DIP，任务栏自动隐藏时一直压到屏幕最底边（盖住任务栏藏着时留的那条缝），任务栏不隐藏时贴在任务栏上沿（工作区的底边）。整块位图的 alpha 是 1——眼看不见、指针碰得到（alpha 0 的像素指针会穿过去）。指针进来停 120 ms 才叫出程序坞（沿底边快速划过不触发），不用点；指针贴在带里或在程序坞里就一直开着，两者都离开约 0.3 秒后收回。没有常驻定时器，只有进来时那一个 120 ms 的一次性定时器。
+- **感应带和程序坞窗口之间不能留空隙**（2026-12-21 晚，用户：“使用浏览器、Teams 等应用的时候向下滑动鼠标触发的是 Windows 的 taskbar，我们的 dock 没有触发，还不是每次都不触发；有时候 taskbar 还不消失了”）。日志对上了一种情形：底边的带只有 6 px 厚、程序坞窗口的底边在 1368，中间 66 px 是任务栏的地盘，两边都不在——指针从底边往上走向图标，穿过这 66 px 时已经离开了带，0.3 秒后程序坞缩回（17:20:27 叫出、0.52 秒后缩回，中间没有一个 hover 行），用户看到的是程序坞闪一下没了。现在程序坞为指针露着时带子一直长到程序坞窗口的底下（`EdgeStrip.Place` 的 `held`，重叠 1 px），指针从底边走进程序坞不断线；程序坞收回去时带子又变回 4 DIP。还没证实的是任务栏为什么自己出来、出来后为什么有时不回去（要用户回来后的日志）。为此 `DockApp.WatchTheTaskbar` 在每次窗口扫描时看一眼任务栏的位置（`Taskbar.IsOut`：停着时只在屏幕边留 2 px），出来/收回去各写一行 `taskbar -> out/parked; pointer x,y; strip armed/off, under the pointer`——再出这种事，对着日志里 `edge strip: the dock comes out`、`visibility -> hidden` 和这几行的先后看。锁屏期间任务栏停在显示的位置（被锁屏窗口盖着），日志会写 `out`，那不算数。
 - **合成的 `WM_MOUSEMOVE` 测不出“指针贴边后叫出程序坞”**：分层窗口每次 `WM_MOUSEMOVE` 都调 `TrackMouseEvent`，指针不在窗口上时 Windows 立刻（几毫秒内）补发一个真的 `WM_MOUSELEAVE`，停留的定时器刚起就被叫停——这是对的，指针确实不在那儿。要叫出程序坞得把指针真的挪过去：`SetCursorPos` 不算输入（不改 `GetLastInputInfo`），不会打扰“用户离开了多久”的判断，锁屏时跳过。
 - **`SetCursorPos` 之后要放回原处**（`GetCursorPos` 先存）。
 - **用 PowerShell 的 `CopyFromScreen` 核对屏幕上的像素，先 `SetProcessDPIAware()`**：不做的话进程按逻辑坐标抓图，抓到的是缩小过的桌面（150% 下小 1.5 倍），角上的东西会找不到。

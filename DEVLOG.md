@@ -16,6 +16,7 @@
 - 12-21 下午：角落的 d 默认也藏起来——鼠标滑到右下角那块感应区才淡入，点一下程序坞出来（见时间线 12-21 的第五条）；感应区一直伸到屏幕的角上，鼠标甩到最角上也在里面（第六条）。发布物 13:58 重新发过，12,631,517 字节。**傍晚这两条都作废**：用户嫌多了一个步骤，改回贴边即出——程序坞正下方一条看不见的感应带（第七条），`dee-test` 换成 `edge-test`，还没跑过；整套回归同样没跑。
 - 12-21 下午稍晚：启动器带起来的窗口归到自己的图标下（豆包不再多出一个重复项），运行中的应用用它窗口上的图标，右键菜单可以手动指定、撤销（见时间线 12-21 的第七条）。发布物 14:49 重新发过，12,634,445 字节。新写的 `tie-test` 还没跑过。
 - 12-21 傍晚：桌面时钟和日历按方案 B 重做为更清楚的双卡片层次，采用 delaware 的品牌红、暖灰、中性灰和细体文字；时钟从格状两行改成“本地大时间 + 日期星期 + 下方单列时区”，日历保持整月视图，卡片统一 280 DIP 宽、圆角 20 DIP。发布物重新生成并启动，亮色和深色离屏预览都核对过；玻璃高光原先有一条横向接缝，修成只填自己的渐变矩形。整套回归和空闲资源测试仍没跑。
+- 12-21 晚上：感应带在程序坞为指针露着时一直长到程序坞窗口底下（指针从底边往上走进图标不再半路缩回），每次窗口扫描顺带记一行任务栏的位置；`switch-test` 补进全套，三个测试里算错的图标坐标修对。发布物 17:4x 重发（12,6xx 字节，见时间线）。**21:45 第一次在最终版上跑完整套**（用户锁屏）：除拖动那一项按规矩跳过外全部跑完、逐行核对都符合，日志无 WARN / ERROR，空闲 30 秒 CPU 0 ms、提交内存 29 MB；`switch-test` 的“在前面”锁屏下验不了，用户回来后再跑一次。
 
 本机实测（Windows 内部预览版 26300；12-20 的数字是 125% 缩放时量的，这台笔记本上午是 150%，12-21 下午起是 200%）：
 
@@ -35,7 +36,7 @@
 还没验证的：
 
 - 搜索框用**真实键盘和中文输入法**打字。我是用消息把文字送进去的，真打字只能由用户试。
-- **最终版上整套回归一次也没有跑。** 最终版指 15:55 发布的 `dist\DayouDock.exe`。其中 `calendar-test` 是按纯月历重写的，`picker-test` 新加了搜索、字母跳转几步，这两个和其余测试都还没有在它上面跑过（以前各个测试是在更早的版本上跑通的）。12-20 傍晚起了一个后台任务，等用户离开 3 分钟且没锁屏再跑，一直没等到；晚上按用户的决定停下，留给下次。12-21 中午的版本（12:23 发布）同样没跑过：13:02 起了一次，用户在电脑前，`headless-test` 第一步就停了。
+- **最终版上整套回归跑过一次（12-21 21:45，用户锁屏）**：`config-selftest`、`headless-test`、`edge-test`（11 步）、`more-test`、`switch-test`、`tie-test`、`picker-test`、`config-backup-test`、`crowd-test`、`clock-test`、`calendar-test`、`measure-idle`、`desktop-test` 都跑完且逐行符合，`widget-drag-test` 锁屏时按规矩跳过。还没验的：`switch-test` 的“在前面”（锁屏下 `SetForegroundWindow` 被拒，只看到对的那个还原了）、`widget-drag-test`、以及 `Restore-UserDock` 换成 `start-dock.ps1` 之后用户回来看一眼程序坞是不是自己回来了（各测试结束后日志都写了 `the user's dock is running again`，但没在屏幕上看过）。
 - 中午这版还没量的：两张卡片（B 版）重画一遍的时间、去掉待办后的内存、添加应用面板修好之后用真实鼠标点一遍的感觉（只用 `--poke` 的消息核对过）。下午这版还没量的：`dee-test` 的全部步骤（重写后一次都没跑，下午又加了“指针顶到屏幕最角上”一步）、空闲内存和 CPU（只看了启动日志，无 WARN / ERROR）。
 - **下午 14:20 起测试结束后的“把用户的程序坞重新启动”换成了 `start-dock.ps1` 的方式**（原因见“下午补：关掉 AI 助手，程序坞跟着没了”），改完之后没有任何一个测试跑过，这一步要等下次跑测试时看。用脚本启动的进程不在助手的 Job 里（核对过父链），但“助手关掉后程序坞还活着”只能在助手外面验证。
 - 下次怎么跑：在仓库目录下 `powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1`，它会自己等用户离开；只跑那两个就加 `-Only picker-test,calendar-test`。跑完把结果记在这里。
@@ -228,6 +229,20 @@
 - 改法：`WindowsNewestFirst` 排序——先按“大窗口 / 侧窗”分：还原面积不到最大窗口四分之一的算侧窗（会议小窗 74k 像素，Dashboard 843k），永远排在大窗口后面；同为大窗口按最后到过前台排；再按面积。切换本身改成 `BringToFront`：最小化的先还原，`SetForegroundWindow` 不认（Windows 只让前台进程随意改前台）就把自己的输入队列借给它（`AttachThreadInput`，`DesktopWindow.TakeTheFocus` 的写法）再 `BringWindowToTop`，日志写明每一步的结果。右键菜单加“切换到窗口…”子菜单（有两个以上窗口时才出现），列出各窗口的标题，点哪个切哪个。
 - 核对（用户自己的程序坞，发布版 17:13 重发，12,639,109 字节）：三个窗口先都最小化，`--poke` 点 Teams 图标，日志 `switch to window 6363262 of '…Teams.exe' ("Delivery Excellence Dashboard | …"): was minimized True, restored True, request granted True, in front True, input shared False`，前台是 Dashboard、Chat 仍最小化，会议小窗随后被 Teams 自己关掉了。右键菜单看到“切换到窗口…”这一行（截图）；子菜单本身没能用合成消息展开，没亲眼看到里面的列表。
 - 没验证的：`switch-test`（新写的，开两个字符映射表：一大一小都最小化点图标出大的、小的刚才在前也一样、两个都大时最后在前面的出来）一次没跑，用户在电脑前。用户自己再点 Teams 的效果也没等到他的回话。
+
+**晚上：感应带长到程序坞底下——指针从底边往上走进程序坞不再半路缩回**（用户 17:25：“现在很不稳定啊！。。。特别是使用浏览器 teams 等应用的时候 向下滑动鼠标 触发的是 windows 的 task bar 我们 dock 的没有触发 还不是每次都不触发。。。有时候 windows 的 taskbar 还不消失不隐藏了”）
+- 看日志对上一种情形：用户自己的程序坞 17:20:27 叫出来（`edge strip: the dock comes out`），0.52 秒后缩回（`visibility -> hidden`），中间没有一个 hover 行——指针从底边往上走向图标，经过了一条两边都不在的地带：底边的带只有 6 px 厚（y 1434–1440），程序坞窗口的底边在 1368，中间 66 px 是藏着的任务栏留的，既不在带里也不在程序坞窗口上；程序坞给指针露着的那 0.3 秒一到就收回，用户看到的是闪一下没了，而任务栏那条缝还在底下。
+- 改法（`EdgeStrip.cs`、`DockApp.cs`、`Taskbar.cs`）：程序坞为指针露着时带子一直长到程序坞窗口的底下（`EdgeStrip.Place` 的 `held`，重叠 1 px），指针从底边走进程序坞不断线；程序坞收回去时带子又变回 4 DIP。顺带 `DockApp.WatchTheTaskbar`：每次窗口扫描时看一眼任务栏的位置（`Taskbar.IsOut`，停着时只在屏幕边留 2 px），出来/收回去各写一行 `taskbar -> out/parked; pointer x,y; strip armed/off, under the pointer`。
+- 核对（用户自己的程序坞，发布版 17:4x 重发）：`--esnapshot` 看到 `held` 时带 {814,1367} 930×73，从底边一直贴到程序坞窗口的底边（1368），中间没有空隙；收回去后变回 930×6。`edge-test` 加了这一步（出来之后带子长到程序坞窗口底下、`WindowFromPoint` 在中间每一点都是带或程序坞），21:45 的全套里通过。日志无 WARN / ERROR。
+- 还没证实的：任务栏为什么自己滑出来、出来后为什么有时不回去。可能性有三种——(a) 指针从底边穿过那 66 px 时任务栏自己的感应条（屏幕最底 2 px）被碰到；(b) 全屏的浏览器/Teams 底下任务栏被“压”出来后焦点交给了任务栏（以前见过这个 Windows 的毛病：没有窗口拿着焦点时它把焦点交给任务栏，任务栏因此不缩回）；(c) 程序坞缩回时 `ShowWindow` 露出的底下那一块正好是任务栏。锁屏期间没法用真指针复现。用户回来后，再出这种事就对着日志里 `edge strip: the dock comes out`、`visibility -> hidden` 和 `taskbar -> out/parked` 三行的先后看。
+
+**晚上：switch-test 第一次进全套就点空了——两个测试里的图标坐标都算错**
+- 现象：`run-all-tests.ps1` 的清单里一直漏了 `switch-test`（写完没加进去），21:45 第一次跑：用一连串合成的 `move` 横着扫图标在哪，扫不到 `hover -> Character Map`，三次点击都是 `click at 0,128 came to nothing`。
+- 原因两层：① 坐标——不声明 DPI 感知的 PowerShell 拿到的是逻辑坐标（150% 下小 1.5 倍），而且图标行中心要从**窗口底边**往上量 62 DIP（阴影 20 + 面板内边 10 + 半个图标 32），放大 1.6 的窗口比 1.0 高出一截（气泡留的），原先写死的 y 在 1.0 的窗口里落在图标外；② 扫描——放大开着时，每次合成的 move 先放大图标、推开邻居，Windows 随即补发一个真的 `WM_MOUSELEAVE`（指针不在窗口上），动画往回走还没归位，下一次 move 就落到右边一格，扫出来的全是错位。
+- 改法：`more-test`、`tie-test`、`switch-test` 都先 `SetThreadDpiAwarenessContext(-4)` 再 `GetWindowRect`，缩放从日志 `ready in … dpi 1.5` 取，按几何算坐标不再扫描；`switch-test` 的配置把 `Magnification` 设成 1.0（没有动画，命中稳定）；`run-all-tests.ps1` 把 `switch-test` 加进清单（排在 `more-test` 后面）。
+- 21:45 全套（用户锁屏，150%、2560×1440）：`config-selftest`、`headless-test`、`edge-test`（11 步）、`more-test`、`switch-test`、`tie-test`、`picker-test`、`config-backup-test`、`crowd-test`、`clock-test`、`calendar-test`、`measure-idle`、`desktop-test` 都跑完了，只有 `widget-drag-test` 按规矩跳过（锁屏）。逐行读下来都和期望一致，日志无 WARN / ERROR；空闲 30 秒 CPU 0 ms、提交内存 29 MB（`measure-idle`）。
+- switch-test 三次点击日志都是 `switch to window …: was minimized True, restored True, request granted False, in front False, input shared True`——对的那个窗口还原了、另一个保持最小化，三步都对；**“在前面”锁屏下验不了**（锁屏窗口占着前台，`SetForegroundWindow` 被拒），用户回来后要再跑一次。
+- 踩到的：`run-all-tests.ps1` 的摘要会把以时间戳开头的行滤掉（全文在 `tools\out\<测试>.txt`），所以 runner 输出里 “--- dock log ---” 那段看着是空的，直接跑才看到——不是测试的毛病。另有一次临时探针忘了先设 `GLASSDOCK_TEST_CONFIG_DIR`，点在用户自己的程序坞上（幸好点在图标上方的空白处），AGENTS 里加了规矩。
 
 ## 决定与取舍
 
