@@ -94,7 +94,7 @@ try {
     Click-Card 332 62
     $state = Get-Calendar
     "   after forward, back, back: $($state.Now)   (expected: $($today.AddMonths(-1).ToString('yyyy-MM')) shown)"
-    Click-Card 70 62                                                      # today
+    Click-Card 252 62                                                     # today (at the end of the head, before the arrows)
     $state = Get-Calendar
     "   after today: $($state.Now)   (expected: $month shown, $($today.ToString('yyyy-MM-dd')) chosen)"
     Click-Card 355 220                                                    # a day of the grid
@@ -102,7 +102,7 @@ try {
     "   a day of the grid clicked (the Sunday of the third week): $($state.Now)   (expected: $($cell.ToString('yyyy-MM')) shown, $($cell.ToString('yyyy-MM-dd')) chosen)"
     [void](Invoke-Dock @('--snapshot', "$out\e2"))
     if ($cell -ne $today) {
-        Click-Card 70 62                                                  # today again
+        Click-Card 252 62                                                 # today again
         $state = Get-Calendar
         "   after today again: $($state.Now)   (expected: $month shown, $($today.ToString('yyyy-MM-dd')) chosen)"
     }
