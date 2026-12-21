@@ -41,7 +41,7 @@ src/DayouDock/
   Dock/FramePump.cs       动画的节拍：跟着垂直同步，停下来时线程睡着、不占 CPU
   Dock/AppPicker.cs       应用面板，三种模式：添加应用 / 更多应用 / 运行中的应用
   Dock/SearchBox.cs       面板顶部的搜索框：一个独立的小窗口，里面是 Windows 自己的编辑框
-  Dock/DeeButton.cs       程序坞收起来时角落里的 d 圆钮：碰一下程序坞出来
+  Dock/DeeButton.cs       程序坞收起来时角落里的一块感应区：平时什么也看不见，鼠标进来 d 才淡入，点一下程序坞出来
   Items/InstalledApps.cs  开始菜单里的全部应用；AppOrder：按拼音排序、归到首字母
   Items/ItemInfo.cs       一个可启动的东西（程序、快捷方式、文件夹、文件、网址）怎么解析；系统自带的选文件、选图标对话框
   Items/RunningApps.cs    运行中的应用和它们的窗口
@@ -108,7 +108,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 |---|---|---|
 | `config-selftest` | 配置的保存、备份、恢复 | 不会：不开窗口 |
 | `headless-test` | 程序坞的基本交互、空闲时的资源占用 | 只发消息，锁屏时也能跑 |
-| `dee-test` | 角落的 d 圆钮：程序坞收起后在、碰一下出来、点一下多留、鼠标走进去不缩回、空闲不占 CPU | 只发消息，锁屏时也能跑 |
+| `dee-test` | 角落的感应区：程序坞收起后在、平时什么也看不见、碰一下不叫出、鼠标真滑进去 d 才出现、点一下出来多留、鼠标走进去不缩回、空闲不占 CPU | 点击和碰用消息；看 d 要把指针真的挪过去一下再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
 | `more-test` | “更多应用”入口和面板 | 开一个记事本，测完关掉 |
 | `picker-test` | “添加应用”面板：点击固定、搜索、字母跳转、关闭 | 面板在屏幕上出现几秒 |
 | `config-backup-test` | 配置读不出来、丢失时从备份恢复 | 面板在屏幕上出现几秒 |
@@ -138,7 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 |---|---|
 | `--preview <前缀> [悬停的图标序号] [多几个运行中的应用] [drag=clock:380,80] [hover=calendar:120,90]` | 在屏幕外把程序坞、桌面和卡片画一遍，存成以前缀开头的 png |
 | `--picker-preview <前缀> [滚动几行] [多几个运行中的应用] [find=out]`，`--more-preview`，`--running-preview` | 三种面板的预览，参数相同 |
-| `--snapshot <前缀>`，`--psnapshot <前缀>` | 向运行中的程序坞、面板要一张它此刻画面的图 |
+| `--snapshot <前缀>`，`--psnapshot <前缀>`，`--dsnapshot <前缀>` | 向运行中的程序坞、面板、角落的感应区要一张它此刻画面的图（感应区的那张会在日志里写明 d 显示到第几步） |
 | `--poke <动作>…` | 向运行中的程序坞发合成的鼠标、键盘消息，动作依次执行 |
 | `--apps <输出文件> [图标尺寸]` | 导出开始菜单的应用清单，以及每个条目解析、读图标各花了多久 |
 | `--icon <目标> <尺寸> <输出.png>` | 看系统给某个条目的图标原图 |
@@ -166,7 +166,7 @@ ptype:<文字>  pletter:<字母>                                             面
 dclick / drclick:x,y                                                    自己的桌面（屏幕坐标）
 ```
 
-窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；两张卡片同类、标题 `DayouDock.Clock` / `DayouDock.Calendar`；搜索框 `DayouDock.Search`；自己的桌面 `DayouDock.Desktop`；角落的 d 圆钮 `DayouDock.Dee`（只在程序坞收起来时存在）。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
+窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；两张卡片同类、标题 `DayouDock.Clock` / `DayouDock.Calendar`；搜索框 `DayouDock.Search`；自己的桌面 `DayouDock.Desktop`；角落的感应区 `DayouDock.Dee`（只在程序坞收起来时存在；窗口本身一直可见，看不见的是它上面的 d）。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
 
 ## 一次改动的流程
 
@@ -206,7 +206,7 @@ dclick / drclick:x,y                                                    自己�
 
 ## 开发机
 
-所有实测都来自一台 Windows 内部预览版（26300）的电脑；缩放 2026-12 起是 150%（更早的实测数字是 125% 时量的），滚轮默认发给鼠标下面的窗口（`MouseWheelRouting = 2`）。换一台电脑，这三项可能不同：涉及窗口层级、任务栏、滚轮的表现，以那台电脑上实际看到的为准。
+所有实测都来自一台 Windows 内部预览版（26300）的电脑；缩放 2026-12-21 下午起是 200%、屏幕 2560×1600（之前是 150%、2560×1440；更早的实测数字是 125% 时量的），滚轮默认发给鼠标下面的窗口（`MouseWheelRouting = 2`）。换一台电脑，这几项可能不同：涉及窗口层级、任务栏、滚轮的表现，以那台电脑上实际看到的为准。
 
 ## 踩过的坑
 
@@ -219,7 +219,9 @@ dclick / drclick:x,y                                                    自己�
 - **内存会在锁屏、通知、电源这些系统事件之后慢慢涨**：这些事件之后整理一次；窗口事件安静 10 秒以后，提交内存比上次整理后多了 4 MB 以上才再整理一次。
 - **逐像素透明的分层窗口上，文字没有 ClearType**：先画在不透明的一层上，再贴回玻璃的圆角之内。
 - **发布配置里没有 ICU**（`InvariantGlobalization`），.NET 按区域的排序不可用。中文的拼音顺序靠 Windows 的 `CompareStringEx`：它有 9 个参数，少一个就每次都返回 0（那是出错，不是“相等”）。
-- **程序坞收起来后，鼠标停在屏幕最底边并不在程序坞窗口上**（程序坞为了给任务栏让位，上移了一条），贴边的感应条又会把任务栏一起叫出来、还得定时看指针位置。所以唤出走角落的 d 圆钮（`Dock/DeeButton.cs`）：它是一个独立的分层窗口，离屏幕边缘 16 DIP，鼠标碰到就发 `Touched`。
+- **程序坞收起来后，鼠标停在屏幕最底边并不在程序坞窗口上**（程序坞为了给任务栏让位，上移了一条），贴边的感应条又会把任务栏一起叫出来、还得定时看指针位置。所以唤出走角落的感应区（`Dock/DeeButton.cs`）：它是一个独立的分层窗口，96 DIP 见方，整块位图的 alpha 是 1——眼看不见、指针碰得到（alpha 0 的像素指针会穿过去）；d 只在指针进来时淡入，点一下才把程序坞叫出来（2026-12-21 用户要求：平时什么都不显示，不要常驻一个 d）。
+- **合成的 `WM_MOUSEMOVE` 测不出“指针进来后 d 显示”**：分层窗口每次 `WM_MOUSEMOVE` 都调 `TrackMouseEvent`，指针不在窗口上时 Windows 立刻（几毫秒内）补发一个真的 `WM_MOUSELEAVE`，淡入刚走一步就被淡出抵消——这是对的，指针确实不在那儿。要看 d 得把指针真的挪过去：`SetCursorPos` 不算输入（不改 `GetLastInputInfo`），不会打扰“用户离开了多久”的判断，锁屏时跳过。
+- **`SetCursorPos` 之后要放回原处**（`GetCursorPos` 先存）。
 - **用 PowerShell 的 `CopyFromScreen` 核对屏幕上的像素，先 `SetProcessDPIAware()`**：不做的话进程按逻辑坐标抓图，抓到的是缩小过的桌面（150% 下小 1.5 倍），角上的东西会找不到。
 - **锁屏时有一个全屏的锁屏窗口压在一切之上**，真实指针够不着卡片：拖动测试看到它就跳过。
 - **注入过真实指针输入之后，“用户离开了多久”会被打扰**：拖动测试排在全套的最后。
