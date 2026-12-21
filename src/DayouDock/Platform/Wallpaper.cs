@@ -69,7 +69,18 @@ internal static class Wallpaper
         for (uint i = 0, count = api.GetMonitorDevicePathCount(); i < count; i++)
         {
             string id = api.GetMonitorDevicePathAt(i);
-            api.GetMonitorRECT(id, out RECT rect);
+            RECT rect;
+            try
+            {
+                api.GetMonitorRECT(id, out rect);
+            }
+            catch (COMException)
+            {
+                // A monitor that was unplugged can stay in the shell's device list while the desktop
+                // no longer shows it; its rectangle query fails. Skip such a ghost: there is nothing
+                // to paint on a monitor that is not part of the desktop topology.
+                continue;
+            }
             string path = api.GetWallpaper(id);
             result.Add(new Info(id, rect, string.IsNullOrEmpty(path) ? null : path, position, background, slideshow));
         }
