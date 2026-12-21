@@ -680,7 +680,7 @@ internal sealed class DockApp : IDisposable
         }
         var plate = Rectangle.Round(_g.Plate);
         plate.Offset(_g.Window.Location);
-        _edge.Place(plate, _workArea, _monitorArea, _config.Edge, Taskbar.AutoHides());
+        _edge.Place(plate, _g.Window, _workArea, _monitorArea, _config.Edge, Taskbar.AutoHides(), _peeking);
         bool wanted = _config.ShowMode != ShowMode.Always && (_slideTarget > 0.5f || _peeking);
         if (wanted) _edge.Arm(); else _edge.Disarm();
     }
@@ -892,6 +892,7 @@ internal sealed class DockApp : IDisposable
     /// <summary>True when an application window covers the plate, which is what "smart hide" reacts to.</summary>
     private void UpdateOverlap()
     {
+        WatchTheTaskbar();
         bool overlap = false;
         if (_config.ShowMode != ShowMode.Always)
         {
@@ -908,6 +909,25 @@ internal sealed class DockApp : IDisposable
         Log.Info($"overlap -> {overlap}");
         if (!overlap && _config.ShowMode == ShowMode.SmartHide) _peeking = false;   // the window that hid the plate is gone; in edge hiding only the timer or the pointer decides
         UpdateVisibility();
+    }
+
+    private bool? _taskbarOut;
+
+    /// <summary>
+    /// Notes in the log each time the Windows taskbar goes from parked to out or back, and where the pointer is at
+    /// that moment: on 2026-12-21 the user saw the taskbar come out instead of the dock, and stay out, with no way
+    /// to tell afterwards which of the two the pointer had touched. One rectangle read per window scan; nothing is
+    /// written while the taskbar stays where it is.
+    /// </summary>
+    private void WatchTheTaskbar()
+    {
+        bool? now = Taskbar.IsOut(_monitorArea);
+        if (now == _taskbarOut) return;
+        _taskbarOut = now;
+        Win32.GetCursorPos(out POINT p);
+        bool onTheEdge = PointerOnTheEdge();
+        string strip = _edge is null ? "none" : _edge.Visible ? "armed" : "off";
+        Log.Info($"taskbar -> {(now == null ? "missing" : now.Value ? "out" : "parked")}; pointer {p.X},{p.Y}; strip {strip}{(onTheEdge ? ", under the pointer" : "")}");
     }
 
     private void UpdateVisibility()

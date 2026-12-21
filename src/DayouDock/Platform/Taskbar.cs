@@ -53,4 +53,15 @@ internal static class Taskbar
         if (tray == 0 || !Win32.GetWindowRect(tray, out RECT rect)) return 0;
         return Win32.TaskbarEdge() is 0 or 2 ? rect.Width : rect.Height;
     }
+
+    /// <summary>
+    /// Whether the taskbar is out (its window on the screen) or parked (a taskbar that hides itself leaves two pixels
+    /// at the edge of the screen, the rest hanging beyond it). Null when there is no taskbar.
+    /// </summary>
+    public static bool? IsOut(Rectangle screen)
+    {
+        nint tray = Win32.FindWindowW("Shell_TrayWnd", null);
+        if (tray == 0 || !Win32.GetWindowRect(tray, out RECT rect)) return null;
+        return rect.Top < screen.Bottom - rect.Height / 2;
+    }
 }

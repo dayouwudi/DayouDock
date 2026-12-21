@@ -52,8 +52,12 @@ internal sealed unsafe class EdgeStrip : IDisposable
     /// With a taskbar that hides itself the strip lies at the edge of the screen itself, over the sliver the taskbar
     /// leaves; with a taskbar that stays in sight there is no reaching the screen's edge there, and the strip lies along
     /// the top of the taskbar (the bottom of the work area), as close to the edge as the pointer can get.
+    /// While the dock is out for the pointer (<paramref name="held"/>), the strip reaches from the edge up to the dock's
+    /// window: between the two lies the taskbar's band, and a pointer on its way from the edge into the dock would leave
+    /// the strip there and the dock would go back in under it before it arrived (2026-12-21, seen in the log: summoned
+    /// and back within half a second, nobody reaching the dock).
     /// </summary>
-    public void Place(Rectangle plate, Rectangle workArea, Rectangle screen, DockEdge edge, bool taskbarHides)
+    public void Place(Rectangle plate, Rectangle dock, Rectangle workArea, Rectangle screen, DockEdge edge, bool taskbarHides, bool held)
     {
         // A window is told the scaling of the screen it lies on, so the first time it goes there before it is sized.
         if (!_placed) _window.SetBounds(screen.Left, screen.Bottom - 16, 8, 8);
@@ -66,6 +70,13 @@ internal sealed unsafe class EdgeStrip : IDisposable
             DockEdge.Left => new Rectangle(taskbarHides ? screen.Left : workArea.Left, plate.Top + (plate.Height - length) / 2, thickness, length),
             _ => new Rectangle((taskbarHides ? screen.Right : workArea.Right) - thickness, plate.Top + (plate.Height - length) / 2, thickness, length),
         };
+        if (held && !dock.IsEmpty)
+        {
+            // Up to the dock's window, one pixel under it so that no seam is left between the two.
+            if (edge == DockEdge.Bottom && dock.Bottom <= bounds.Top) { bounds.Height += bounds.Top - dock.Bottom + 1; bounds.Y = dock.Bottom - 1; }
+            else if (edge == DockEdge.Left && dock.Left >= bounds.Right) bounds.Width += dock.Left - bounds.Right + 1;
+            else if (edge == DockEdge.Right && dock.Right <= bounds.Left) { bounds.Width += bounds.Left - dock.Right + 1; bounds.X = dock.Right - 1; }
+        }
         if (_placed && _window.Bounds == bounds) return;
         _window.SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
         Paint();

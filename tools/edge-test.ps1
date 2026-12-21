@@ -162,6 +162,9 @@ try {
         $tb1 = Get-TaskbarRect
         "   0.5 s with the pointer there: $(Get-Visibility); the taskbar $($tb1.Top),$($tb1.Bottom)   (expected shown; as before: parked)"
         "   the strip: $(Get-EdgePicture 'edge-4-out')   (expected visible True, pointer in)"
+        $r2 = Get-Rect $h
+        $dock2 = Get-Rect ([EdgeNative]::FindWindowW('DayouDock.LayeredWindow', 'DayouDock'))
+        "   the strip with the dock out: $($r2.Left),$($r2.Top)-$($r2.Right),$($r2.Bottom), the dock window $($dock2.Left),$($dock2.Top)-$($dock2.Right),$($dock2.Bottom)   (expected: as long as before, but reaching up from the screen's bottom to 1 px above the dock window's bottom ($($dock2.Bottom - 1)), so that the pointer can walk up from the edge into the dock without a gap; thin again once the dock is in)"
         Start-Sleep -Milliseconds 3000
         "   4 s with the pointer still there: $(Get-Visibility)   (expected shown: the pointer rests on the strip)"
         Assert-UserStillAway 'resting'
