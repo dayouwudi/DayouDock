@@ -50,7 +50,6 @@ internal sealed class DockApp : IDisposable
     private const int DragThreshold = 4;                     // DIPs before a press becomes a drag (a click is a click on every screen)
     private const int LaunchTimeoutMs = 2200;
     private const int PeekHoldMs = 320;
-    private const int CornerHoldMs = 1500;                    // after the pointer left the dee button: time to walk from the corner to the dock
     private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start, a click on the dee button): time enough to reach it
     private const int QuietMs = 10000;                       // no change among the windows for this long: the activity is over
     private const int RefitDelayMs = 3000;                   // the fitted icon size has stayed the same this long: the pictures are made again for it
@@ -656,7 +655,8 @@ internal sealed class DockApp : IDisposable
 
     /// <summary>
     /// The dee button goes to the bottom right corner of the work area, above the strip the taskbar slides into. It is
-    /// shown only while the dock is in: a window covers it, or the mode is edge hiding. With the dock always shown
+    /// armed only while the dock is in: a window covers it, or the mode is edge hiding. Then the corner feels the
+    /// pointer, the dee shows while the pointer is in it, and a click brings the dock out. With the dock always shown
     /// there is nothing to call in, and the corner stays clear.
     /// </summary>
     private void UpdateDeeButton()
@@ -664,20 +664,20 @@ internal sealed class DockApp : IDisposable
         if (_dee is null)
         {
             _dee = new DeeButton();
-            _dee.Touched += OnDeeTouched;
+            _dee.Clicked += OnDeeClicked;
         }
         _dee.Place(_workArea);
         bool wanted = _config.ShowMode != ShowMode.Always && _slideTarget > 0.5f;
-        if (wanted) _dee.Show(); else _dee.Hide();
+        if (wanted) _dee.Arm(); else _dee.Disarm();
     }
 
-    /// <summary>The pointer came onto the dee button, or clicked it: the dock comes out, and stays out long enough to be reached.</summary>
-    private void OnDeeTouched(bool clicked)
+    /// <summary>A click in the corner brings the dock out, and keeps it out long enough to be reached.</summary>
+    private void OnDeeClicked()
     {
         if (!_peeking) Log.Info("dee button: the dock comes out");
         _peeking = true;
         UpdateVisibility();
-        ArmPeekTimer(clicked ? ShowHoldMs : CornerHoldMs);
+        ArmPeekTimer(ShowHoldMs);
     }
 
     // ---------------------------------------------------------------- running apps & visibility
@@ -968,8 +968,8 @@ internal sealed class DockApp : IDisposable
         else if (id == (int)TimerId.Peek)
         {
             Win32.KillTimer(hwnd, id);
-            // Still on the dee button, or in the dock: the dock stays out (the button asks again on every move).
-            if (!_mouseInside && _dee?.UnderPointer() != true) { _peeking = false; UpdateVisibility(); }
+            // The pointer has not come into the dock: it goes back in.
+            if (!_mouseInside) { _peeking = false; UpdateVisibility(); }
         }
         else if (id == (int)TimerId.Trim)
         {

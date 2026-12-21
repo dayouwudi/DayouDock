@@ -16,8 +16,8 @@ internal static class Program
 
         if (args.Length > 0 && args[0] == "--spike")
             return Spike.SpikeRunner.Run(args[1..]);
-        if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot"))
-            return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot");
+        if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot" || args[0] == "--dsnapshot"))
+            return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot", windowTitle: args[0] == "--dsnapshot" ? "DayouDock.Dee" : "DayouDock");
         if (args.Length > 1 && args[0] == "--poke")
             return Diagnostics.Poke(args[1..]);
         if (args.Length > 2 && args[0] == "--launch")
