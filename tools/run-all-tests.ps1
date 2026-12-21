@@ -16,7 +16,7 @@ if ($running) { $userDock = $running.Path }
 $env:GLASSDOCK_USER_DOCK_EXE = $userDock
 "idle for $([int]((Get-IdleMs) / 1000)) s; the user's dock to put back: $userDock"
 # The test of dragging the cards comes last: it injects real pointer input, which makes the next idle check believe the user came back.
-$tests = 'config-selftest', 'headless-test', 'dee-test', 'more-test', 'picker-test', 'config-backup-test', 'crowd-test', 'clock-test', 'calendar-test', 'measure-idle', 'desktop-test', 'widget-drag-test'
+$tests = 'config-selftest', 'headless-test', 'dee-test', 'more-test', 'tie-test', 'picker-test', 'config-backup-test', 'crowd-test', 'clock-test', 'calendar-test', 'measure-idle', 'desktop-test', 'widget-drag-test'
 # With "-File" a list comes as one word: "a,b" is two names.
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Only.Count -gt 0) { $tests = @($tests | Where-Object { $Only -contains $_ }) }
@@ -52,8 +52,9 @@ try {
 }
 finally {
     Remove-Item Env:GLASSDOCK_TEST_CONFIG_DIR, Env:GLASSDOCK_TEST_HOLD -ErrorAction SilentlyContinue
+    # Through the running shell, so that the user's dock is in no job of whoever ran the tests (see test-config.ps1).
     if (-not (Get-Process DayouDock -ErrorAction SilentlyContinue) -and $userDock -and (Test-Path $userDock)) {
-        Start-Process -FilePath $userDock
+        Start-Process -FilePath explorer.exe -ArgumentList ('"' + $userDock + '"') -WindowStyle Hidden
         "the user's dock is running again"
     }
 }
