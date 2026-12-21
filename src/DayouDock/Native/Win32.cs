@@ -179,6 +179,7 @@ internal static class WM_APP
     public const uint CardHome = 0x8013;        // a card back to the top right of the screen: 0 the clock, 1 the calendar (development aid)
     public const uint PickerSearch = 0x8014;   // what the app sheet is to look for, as if typed in its search field (development aid)
     public const uint PickerLetter = 0x8015;   // a letter of the app sheet's index to jump to (development aid)
+    public const uint ListItems = 0x8016;     // write what the dock shows right now, item by item and window by window, to the log (development aid)
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>
@@ -355,6 +356,9 @@ internal static partial class Win32
 
     [DllImport("gdi32.dll", SetLastError = true, ExactSpelling = true)]
     internal static extern int GetObjectW(nint h, int c, out DIBSECTION pv);
+
+    [DllImport("gdi32.dll", SetLastError = true, ExactSpelling = true)]
+    internal static extern int GetObjectW(nint h, int c, out BITMAP pv);
 
     [DllImport("gdi32.dll", ExactSpelling = true)]
     internal static extern nint CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);

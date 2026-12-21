@@ -221,6 +221,13 @@ internal static partial class Win32
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool DrawIconEx(nint hdc, int x, int y, nint icon, int width, int height, uint step, nint brush, uint flags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ICONINFO { public bool fIcon; public int xHotspot, yHotspot; public nint hbmMask, hbmColor; }
+
+    /// <summary>The two bitmaps behind an icon handle. The color one says how large the icon really is.</summary>
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    internal static extern bool GetIconInfo(nint icon, out ICONINFO info);
+
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern nint MonitorFromWindow(nint hwnd, uint flags);
 

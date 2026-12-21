@@ -51,6 +51,7 @@ internal sealed class DockApp : IDisposable
     private const float TooltipDelay = 0.28f;                // seconds of hover before the label appears
     private const int DragThreshold = 4;                     // DIPs before a press becomes a drag (a click is a click on every screen)
     private const int LaunchTimeoutMs = 2200;
+    private const int AnswerWaitMs = 4000;                  // after a click on a pinned icon: how long a window may take to come forward and still be taken as the answer
     private const int PeekHoldMs = 320;
     private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start, a click on the dee button): time enough to reach it
     private const int QuietMs = 10000;                       // no change among the windows for this long: the activity is over
@@ -63,7 +64,7 @@ internal sealed class DockApp : IDisposable
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
 
-    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, TrimCheck = 5, Tooltip = 6, Refit = 7, LaunchBase = 1000 }   // 4 was the edge wire's poll, which is gone
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, TrimCheck = 5, Tooltip = 6, Refit = 7, Answer = 8, LaunchBase = 1000 }   // 4 was the edge wire's poll, which is gone
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -118,6 +119,8 @@ internal sealed class DockApp : IDisposable
     private readonly DesktopWidgets _widgets;
     private readonly List<string> _zoneMenu = new();   // the time zones the menu that is up lists, in its order
     private readonly List<DockItem> _tieMenu = new();   // the pinned apps the "same app as…" submenu that is up lists, in its order
+    private nint _answerFrom;                           // the window in front when a pinned icon without windows was clicked (see TieWhatAnswered)
+    private DockItem? _answerItem;                      // that icon, until the look a moment later
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
     private bool _exitRequested;
@@ -759,16 +762,49 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>
-    /// The pinned item a window belongs to when its key is not that item's own. Three ways, in order: the same
+    /// Writes to the log every icon the dock shows, in order, with the keys and targets they went by and the windows
+    /// attached to each, then every application window and its key — what is needed to see why an app is on the
+    /// dock twice (development aid: <c>--poke items</c>).
+    /// </summary>
+    private void LogItems()
+    {
+        Log.Info($"{_visible.Count} items on the dock, {_pinned.Count} pinned on it, {_more.Count} kept in more apps, {_runningItems.Count} running without a pin");
+        for (int i = 0; i < _visible.Count; i++)
+        {
+            DockItem item = _visible[i];
+            string kind = item.Pinned is null ? "running" : item.Pinned.AlsoKnownAs.Count > 0 ? "pinned+known" : "pinned";
+            Log.Info($"  [{i,2}] {kind,-12} '{item.Info.Name}' key='{item.Key}' target='{item.Info.Target}' icon='{item.Info.IconSource}' realIcon={item.HasRealIcon} windows={item.Windows.Count} at=({(int)item.RestCenter},{(int)(_g.Baseline - _m.IconBase / 2f)})");
+            if (item.Pinned is { } pinned) foreach (string known in pinned.AlsoKnownAs) Log.Info($"          also answers to '{known}'");
+            foreach (AppWindow window in item.Windows) Log.Info($"          window {window.Hwnd:X} pid {window.ProcessId} key='{window.Key}' '{Truncate(window.Title, 60)}'");
+        }
+        foreach (AppWindow window in _running.Windows)
+            Log.Info($"  window {window.Hwnd:X} pid {window.ProcessId} key='{window.Key}' '{Truncate(window.Title, 60)}'");
+    }
+
+    private static string Truncate(string text, int max) => text.Length <= max ? text : text[..max] + "…";
+
+    /// <summary>
+    /// The pinned item a window belongs to when its key is not that item's own. Four ways, in order: the same
+    /// Windows package as the pinned store app (Teams and Outlook name no app id on their windows); the same
     /// program under another name, learned before; a launcher's child that lives under what the shortcut points at
     /// (Doubao's stub in Application\ starts app\Doubao.exe); a process descended from what the dock itself started
-    /// a moment ago (the delaware ai agent shortcut runs a script that starts electron.exe). Whatever matched is
-    /// written into <see cref="PinnedItem.AlsoKnownAs"/>, so from then on it is a plain lookup that survives restarts.
-    /// Only program paths are tied: store apps and "explorer" already match exactly.
+    /// a moment ago (the delaware ai agent shortcut runs a script that starts electron.exe). Whatever matched the
+    /// last three is written into <see cref="PinnedItem.AlsoKnownAs"/>, so from then on it is a plain lookup that
+    /// survives restarts. A fifth way, for an app that was already running elsewhere when its icon was clicked,
+    /// is <see cref="TieWhatAnswered"/>. Only program paths are tied by them: store apps already match exactly.
     /// </summary>
     private DockItem? PinnedFor(AppWindow window, ref Dictionary<uint, uint>? parents)
     {
         string key = window.Key;
+        // A process that runs from a Windows package belongs to the app of the same package family, whatever the
+        // window says about itself: Teams' and Outlook's windows carry no app id at all, and the pinned item knows
+        // them only by one. Nothing to learn here: the same will hold next time.
+        if (RunningApps.PackageFamilyOf(key) is { } family)
+        {
+            string prefix = family + "!";
+            foreach (DockItem item in _pinned)
+                if (item.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return item;
+        }
         if (key.Length < 3 || key[1] != ':' || !File.Exists(key)) return null;
         string fileName = Path.GetFileName(key);
         string? folder = Path.GetDirectoryName(key);
@@ -909,6 +945,7 @@ internal sealed class DockApp : IDisposable
         if (msg == WM_APP.WidgetTick) { Log.Info($"widget tick: {_widgets.Tick(wParam != 0)}"); return 0; }
         if (msg == WM_APP.ZoneToggle) { Log.Info(_widgets.ToggleZone(_zoneToToggle)); return 0; }
         if (msg == WM_APP.CardHome) { Log.Info(BackToTheDefault(wParam == 0 ? "clock" : "calendar")); return 0; }
+        if (msg == WM_APP.ListItems) { LogItems(); return 0; }
         // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
         if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
@@ -1072,6 +1109,11 @@ internal sealed class DockApp : IDisposable
             // The icons settled at a size other than the one their pictures were made for (see FitToScreen).
             Win32.KillTimer(hwnd, id);
             if (!_exitRequested) RefitSprites();
+        }
+        else if (id == (int)TimerId.Answer)
+        {
+            Win32.KillTimer(hwnd, id);
+            TieWhatAnswered(final: true);
         }
         else if (id >= (int)TimerId.LaunchBase)
         {
@@ -1317,7 +1359,9 @@ internal sealed class DockApp : IDisposable
     {
         if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
         if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
+        nint frontBefore = _running.ForegroundWindow;
         bool ok = LaunchInfo(item.Info, out uint processId);
+        Log.Info($"launch of '{item.Info.Name}' ({item.Info.Target}): ok={ok}, process {processId}");
         StartBounce(item, ok ? 1 : 3);
         if (ok && !item.HasWindows)
         {
@@ -1327,6 +1371,43 @@ internal sealed class DockApp : IDisposable
             item.LaunchedAt = _clock.Elapsed.TotalSeconds;
             int index = _visible.IndexOf(item);
             if (index >= 0) Win32.SetTimer(_window.Handle, (nint)((int)TimerId.LaunchBase + index), LaunchTimeoutMs, 0);
+            // An app that is already running elsewhere only came forward; which window answered is seen in a moment.
+            _answerFrom = frontBefore;
+            _answerItem = item;
+            Win32.SetTimer(_window.Handle, (nint)(int)TimerId.Answer, AnswerWaitMs, 0);
+        }
+    }
+
+    /// <summary>
+    /// After a click on a pinned icon that had no windows: when the window in front now is one that stood on its own
+    /// among the running apps, it is the app the user meant, started elsewhere (Qoder's launcher hands over to the
+    /// instance that was already running; Copilot's tile shows the window that was there). Its windows are the pinned
+    /// item's from now on. Checked every time a window comes forward, and once more when the time is up (<paramref
+    /// name="final"/>): an Electron app takes a few seconds to hand a second launch to the instance that is running.
+    /// A window the dock's own launch brought up is tied by its process already, and one that belongs to another
+    /// pinned item is left alone.
+    /// </summary>
+    private void TieWhatAnswered(bool final)
+    {
+        DockItem? item = _answerItem;
+        if (item is null) return;
+        bool answered = false;
+        if (!final && item.Pinned is { } target && !item.HasWindows)
+        {
+            nint front = _running.ForegroundWindow;
+            if (front != _answerFrom && _running.TryGet(front, out AppWindow? window) && window.Key != item.Key
+                && !_pinned.Any(pinned => string.Equals(pinned.Key, window.Key, StringComparison.OrdinalIgnoreCase) || pinned.Windows.Contains(window)))
+            {
+                Learn(target, window.Key);
+                SyncWindows();
+                answered = true;
+            }
+        }
+        // The question is closed once answered, when the time is up, or when a window of its own came up (tied by its process already).
+        if (answered || final || item.HasWindows || item.Pinned is null)
+        {
+            Win32.KillTimer(_window.Handle, (nint)(int)TimerId.Answer);
+            _answerItem = null;
         }
     }
 

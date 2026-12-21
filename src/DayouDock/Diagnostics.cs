@@ -83,6 +83,12 @@ internal static class Diagnostics
             if (verb == "picker") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, 0, 0); continue; }
             if (verb == "more") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.More, 0); continue; }
             if (verb == "running") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.Running, 0); continue; }
+            if (verb == "items")
+            {
+                // Every icon on the dock and every application window, with the keys they went by, into the dock's log.
+                Win32.PostMessageW(hwnd, WM_APP.ListItems, 0, 0);
+                continue;
+            }
             if (verb is "clocktick" or "clockpaint")
             {
                 // The minute of the cards on our desktop, now; "clockpaint" paints even where a window covers them.

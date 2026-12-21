@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -62,6 +63,9 @@ internal sealed class RunningApps : IDisposable
 
     public IReadOnlyCollection<AppWindow> Windows => _windows.Values;
     public nint ForegroundWindow { get; private set; }
+
+    /// <summary>The application window with this handle, as the last scan saw it.</summary>
+    public bool TryGet(nint hwnd, [NotNullWhen(true)] out AppWindow? window) => _windows.TryGetValue(hwnd, out window);
 
     public RunningApps() => _hookProc = OnWinEvent;
 
@@ -277,6 +281,25 @@ internal sealed class RunningApps : IDisposable
             pid = parent;
         }
         return false;
+    }
+
+    /// <summary>
+    /// The package family of a program that runs from a Windows package, the way a store app's files are laid out
+    /// (<c>WindowsApps\Name_version_arch__publisher\app.exe</c>): "Name_publisher", which is what the app id of
+    /// every app in that package starts with. Null for anything else. Read off the path rather than asked from the
+    /// process: it is the same answer, and it costs nothing.
+    /// </summary>
+    public static string? PackageFamilyOf(string path)
+    {
+        const string folder = @"\WindowsApps\";
+        int at = path.IndexOf(folder, StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return null;
+        int start = at + folder.Length;
+        int end = path.IndexOf('\\', start);
+        if (end < 0) return null;
+        string full = path[start..end];
+        int first = full.IndexOf('_'), last = full.LastIndexOf('_');
+        return first > 0 && last > first ? full[..first] + "_" + full[(last + 1)..] : null;
     }
 
     private static string TitleOf(nint hwnd)

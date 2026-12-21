@@ -74,12 +74,17 @@ internal static unsafe class IconLoader
     /// The icon a window shows for itself, the one Alt+Tab and the taskbar use: asked from the window first and from
     /// its window class second. Preferred over the exe's icon for a running app that is not pinned: an Electron app,
     /// or anything that sets its icon at run time, shows its real face here and only a generic one on its exe.
+    /// Only a large one is taken (<see cref="MinimumSize"/>): a window that carries a small icon (Teams has 24 pixels,
+    /// Outlook 48) hands out a stretched blur with a dark frame when drawn large, where its exe has the real thing.
     /// The icon belongs to the window and is never destroyed here.
     /// </summary>
-    public static Bitmap? FromWindow(nint hwnd, int size = 256)
+    public const int MinimumSize = 128;
+
+    public static Bitmap? FromWindow(nint hwnd, int size = 256, bool anySize = false)
     {
         nint icon = WindowIcon(hwnd);
         if (icon == 0) return null;
+        if (!anySize && WidthOf(icon) is { } width && width < MinimumSize) return null;
         try
         {
             var straight = new Bitmap(size, size, PixelFormat.Format32bppArgb);
@@ -106,6 +111,13 @@ internal static unsafe class IconLoader
         }
     }
 
+    /// <summary>The width in pixels of the icon a window carries, or null when it has none (development aid).</summary>
+    public static int? WindowIconWidth(nint hwnd)
+    {
+        nint icon = WindowIcon(hwnd);
+        return icon == 0 ? null : WidthOf(icon);
+    }
+
     /// <summary>Only the big icon is asked for: a small one scaled up to the tile would be a blur.</summary>
     private static nint WindowIcon(nint hwnd)
     {
@@ -114,5 +126,26 @@ internal static unsafe class IconLoader
         if (icon != 0) return icon;
         icon = Win32.GetClassLongPtrW(hwnd, Win32.GCLP_HICON);
         return icon != 0 ? icon : Win32.GetClassLongPtrW(hwnd, Win32.GCLP_HICONSM);
+    }
+
+    /// <summary>
+    /// The width in pixels of the icon's own colour bitmap, or null when it cannot be told. The two bitmaps
+    /// <c>GetIconInfo</c> hands out are copies that belong to us and are deleted here; the icon itself is not touched.
+    /// </summary>
+    private static int? WidthOf(nint icon)
+    {
+        if (!Win32.GetIconInfo(icon, out Win32.ICONINFO info)) return null;
+        try
+        {
+            nint bitmap = info.hbmColor != 0 ? info.hbmColor : info.hbmMask;
+            if (bitmap == 0 || Win32.GetObjectW(bitmap, Marshal.SizeOf<BITMAP>(), out BITMAP header) == 0) return null;
+            // A monochrome icon's mask holds both halves, one above the other.
+            return info.hbmColor == 0 ? header.bmWidth / 2 : header.bmWidth;
+        }
+        finally
+        {
+            if (info.hbmColor != 0) Win32.DeleteObject(info.hbmColor);
+            if (info.hbmMask != 0) Win32.DeleteObject(info.hbmMask);
+        }
     }
 }
