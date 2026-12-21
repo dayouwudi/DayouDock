@@ -222,6 +222,13 @@
 - 没验证的：`edge-test`（按新行为重写，含 5b 共 11 步）一次没跑；“快速划过不触发”这一步探针没做成（用户刚碰过鼠标，探针自动跳过）。
 - 走的弯路：中午的 d 圆钮 → 下午的角落感应区 → 傍晚回到贴边。当初拆掉贴边感应条的理由（整条底边都感应、误触、把任务栏一起叫出来、要轮询）这次靠“只在程序坞正下方那一段 + 停留 120 ms + 没有轮询”解决。
 
+**傍晚：点 Teams 出来的永远是那个“会议小窗”**（用户 17:02：“为什么我点teams 它不显示呢。。它正在运行中”）
+- 现象：Teams 跑着三个窗口——“Delivery Excellence Dashboard”（还原后 1280×659）、“Chat | Gillian Coussens”（641×508）、“Meeting compact view”（292×255，贴在右下角，会议早结束了），全最小化着。点程序坞上的 Teams，出来的是那个 255 像素高的小窗，主窗口一直在后面，看上去就像“没显示”。
+- 原因：`NewestWindow` 取“最后到过前台”的那个（`RunningApps` 里的 `LastActive` 戳记）；会议小窗最后一次到过前台，戳记最大。程序坞把它还原到前台之后它又成了戳记最大的——从此每次点 Teams 都只出它。程序坞刚重启时三个窗口戳记都是 0，取枚举顺序第一个，又是它（Z 序最前的是最近还原过的）。
+- 改法：`WindowsNewestFirst` 排序——先按“大窗口 / 侧窗”分：还原面积不到最大窗口四分之一的算侧窗（会议小窗 74k 像素，Dashboard 843k），永远排在大窗口后面；同为大窗口按最后到过前台排；再按面积。切换本身改成 `BringToFront`：最小化的先还原，`SetForegroundWindow` 不认（Windows 只让前台进程随意改前台）就把自己的输入队列借给它（`AttachThreadInput`，`DesktopWindow.TakeTheFocus` 的写法）再 `BringWindowToTop`，日志写明每一步的结果。右键菜单加“切换到窗口…”子菜单（有两个以上窗口时才出现），列出各窗口的标题，点哪个切哪个。
+- 核对（用户自己的程序坞，发布版 17:13 重发，12,639,109 字节）：三个窗口先都最小化，`--poke` 点 Teams 图标，日志 `switch to window 6363262 of '…Teams.exe' ("Delivery Excellence Dashboard | …"): was minimized True, restored True, request granted True, in front True, input shared False`，前台是 Dashboard、Chat 仍最小化，会议小窗随后被 Teams 自己关掉了。右键菜单看到“切换到窗口…”这一行（截图）；子菜单本身没能用合成消息展开，没亲眼看到里面的列表。
+- 没验证的：`switch-test`（新写的，开两个字符映射表：一大一小都最小化点图标出大的、小的刚才在前也一样、两个都大时最后在前面的出来）一次没跑，用户在电脑前。用户自己再点 Teams 的效果也没等到他的回话。
+
 ## 决定与取舍
 
 **自己画，不用 WPF / WinForms / WebView。** 为了四个数：空闲 CPU ≈ 0、零 GPU、单进程、单文件约 12 MB。WPF 和 WinUI 走 GPU 合成、内存大；WebView 是另起的浏览器进程。代价是所有东西都得自己画，输入框这种复杂控件用系统现成的（见下）。

@@ -110,6 +110,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 | `headless-test` | 程序坞的基本交互、空闲时的资源占用 | 只发消息，锁屏时也能跑 |
 | `edge-test` | 贴边的感应带：程序坞收起后在、和程序坞一样长、贴着屏幕底边、指针碰得到却看不见（整张图最大 alpha 1）、发消息碰和点都不叫出、真指针贴上去停一下程序坞出来且任务栏不滑出、带的左端（原先一半宽度盖不到的地方）也一样叫出、带外 60 px 的底边不叫出、一直贴着不缩回、从带里走进程序坞不缩回、快速划过不触发、空闲不占 CPU | 叫出程序坞要把指针真的挪过去再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
 | `more-test` | “更多应用”入口和面板 | 开一个记事本，测完关掉 |
+| `switch-test` | 切换到多窗口的应用：两个窗口一大一小都最小化时点图标出来的是大的、小的那个刚才在前也一样；两个都大时最后在前面的出来 | 开两个字符映射表，测完关掉 |
 | `tie-test` | 启动器（批处理）带起来的窗口归到启动器的图标下：学到、再点切换而不是再开一个、菜单里忘掉 | 开一个字符映射表，测完关掉 |
 | `picker-test` | “添加应用”面板：点击固定、搜索、字母跳转、关闭 | 面板在屏幕上出现几秒 |
 | `config-backup-test` | 配置读不出来、丢失时从备份恢复 | 面板在屏幕上出现几秒 |
@@ -231,3 +232,4 @@ dclick / drclick:x,y                                                    自己�
 - **从 AI 助手（DSH）的命令里用 `Start-Process` 启动的程序坞，会随助手一起被结束**（2026-12-21 用户关掉助手，程序坞跟着没了）：助手把自己跑的每条命令都放进一个 Windows Job（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，不许脱离），命令里起的进程都在这个 Job 里，助手退出时 Job 关闭、里面的一切一起结束，程序坞自己没任何毛病。所以从助手里启动用户的程序坞只能用 `tools\start-dock.ps1`（让正在运行的 explorer 替它启动：进程的父链和 Job 都在助手之外）；`Restore-UserDock` 也改成这样。WMI 的 `Win32_Process.Create` 从助手里调用会返回“拒绝访问”（返回值 2），不能用。
 - **从助手的 pwsh 里构建发布**：`bash` 解析到 WSL 的 bash（没有 cygpath，`tools/dn.sh` 跑不起来），`C:\Program Files\dotnet\dotnet.exe` 是另一个宿主（退出码 -2147450725）。直接用 `& "$env:USERPROFILE\.dotnet\dotnet.exe" publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist`。
 - **`tools\*.sh` 必须是 LF 换行**：旧一点的 Git Bash 读到 CRLF 会出错。仓库里的 `.gitattributes` 已经把它们固定成 LF。
+- **多窗口的应用，点图标切到哪个窗口不能只看“最后到过前台”**：Teams 的会议小窗（还原后 292×255）在会议里到过一次前台，之后点 Teams 出来的永远是它，主窗口一直在后面（用户以为 Teams 没显示）。`DockApp.WindowsNewestFirst` 先把还原面积不到最大窗口四分之一的窗口降到后面，再按最后到过前台、再按面积排；切换时 `SetForegroundWindow` 常常不被认（只有前台进程能随便改前台），要像 `BringToFront` 那样借自己的输入队列（`AttachThreadInput`）再 `BringWindowToTop`，并把它写进日志。
