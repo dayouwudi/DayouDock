@@ -36,7 +36,7 @@ src/DayouDock/
   Diagnostics.cs          开发辅助：向运行中的程序坞要一张画面、发合成的鼠标键盘消息
   Config/AppConfig.cs     配置（config.json，每次保存留一份上一次的）、配置自检
   Dock/DockApp.cs         程序坞本体：布局、放大动画、拖动、菜单与命令、消息的处理（最大的一个文件）
-  Dock/DockItem.cs        一个图标：启动什么、是否在运行、动画状态
+  Dock/DockItem.cs        一个图标：启动什么、是否在运行、动画状态；刚从程序坞点出去的是哪个进程
   Dock/DockMetrics.cs     一切尺寸都由 DPI 和设置算出来
   Dock/FramePump.cs       动画的节拍：跟着垂直同步，停下来时线程睡着、不占 CPU
   Dock/AppPicker.cs       应用面板，三种模式：添加应用 / 更多应用 / 运行中的应用
@@ -44,7 +44,7 @@ src/DayouDock/
   Dock/DeeButton.cs       程序坞收起来时角落里的一块感应区：平时什么也看不见，鼠标进来 d 才淡入，点一下程序坞出来
   Items/InstalledApps.cs  开始菜单里的全部应用；AppOrder：按拼音排序、归到首字母
   Items/ItemInfo.cs       一个可启动的东西（程序、快捷方式、文件夹、文件、网址）怎么解析；系统自带的选文件、选图标对话框
-  Items/RunningApps.cs    运行中的应用和它们的窗口
+  Items/RunningApps.cs    运行中的应用和它们的窗口；一张“哪个进程是谁启动的”的表
   Items/SpriteCache.cs    一个图标在各个尺寸上的现成位图
   Native/Win32.cs         P/Invoke：窗口和消息、WM / WM_APP 常量、分层窗口、启动程序、托盘
   Native/Win32.More.cs    其余的 P/Invoke：外壳、菜单、定时器、窗口枚举
@@ -56,7 +56,7 @@ src/DayouDock/
   Platform/Taskbar.cs     Windows 任务栏的自动隐藏
   Platform/TrayIcon.cs    托盘图标和第一次运行时的气泡提示
   Platform/MenuBuilder.cs 右键菜单
-  Platform/IconLoader.cs  向系统要图标
+  Platform/IconLoader.cs  向系统要图标；从一个窗口上取它自己的那个（WM_GETICON / 类图标）
   Platform/IconCache.cs   图标的磁盘缓存
   Platform/Wallpaper.cs   读 Windows 壁纸，或按显示方式画自选的图片
   Platform/AppIcon.cs     程序自己的图标；AccentBackdrop.cs 只有第 0 阶段的验证在用
@@ -110,6 +110,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 | `headless-test` | 程序坞的基本交互、空闲时的资源占用 | 只发消息，锁屏时也能跑 |
 | `dee-test` | 角落的感应区：程序坞收起后在、平时什么也看不见、碰一下不叫出、鼠标真滑进去 d 才出现、点一下出来多留、鼠标走进去不缩回、空闲不占 CPU | 点击和碰用消息；看 d 要把指针真的挪过去一下再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
 | `more-test` | “更多应用”入口和面板 | 开一个记事本，测完关掉 |
+| `tie-test` | 启动器（批处理）带起来的窗口归到启动器的图标下：学到、再点切换而不是再开一个、菜单里忘掉 | 开一个字符映射表，测完关掉 |
 | `picker-test` | “添加应用”面板：点击固定、搜索、字母跳转、关闭 | 面板在屏幕上出现几秒 |
 | `config-backup-test` | 配置读不出来、丢失时从备份恢复 | 面板在屏幕上出现几秒 |
 | `crowd-test` | 程序坞放满：图标缩小、收进溢出入口、再长回去 | 开十个小的 Windows 工具窗口，测完关掉 |
@@ -141,7 +142,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 | `--snapshot <前缀>`，`--psnapshot <前缀>`，`--dsnapshot <前缀>` | 向运行中的程序坞、面板、角落的感应区要一张它此刻画面的图（感应区的那张会在日志里写明 d 显示到第几步） |
 | `--poke <动作>…` | 向运行中的程序坞发合成的鼠标、键盘消息，动作依次执行 |
 | `--apps <输出文件> [图标尺寸]` | 导出开始菜单的应用清单，以及每个条目解析、读图标各花了多久 |
-| `--icon <目标> <尺寸> <输出.png>` | 看系统给某个条目的图标原图 |
+| `--icon <目标> <尺寸> <输出.png>` | 看系统给某个条目的图标原图；目标写 `hwnd:<窗口句柄>` 就是那个窗口自己的图标 |
 | `--launch <目标> <结果文件>` | 按程序坞点击的方式启动一个目标，记下成没成 |
 | `--autostart on` / `off` | 开关开机自启（和菜单做的一样） |
 | `--zones <输出文件>` | 导出世界时钟用的时区清单 |
@@ -225,6 +226,7 @@ dclick / drclick:x,y                                                    自己�
 - **用 PowerShell 的 `CopyFromScreen` 核对屏幕上的像素，先 `SetProcessDPIAware()`**：不做的话进程按逻辑坐标抓图，抓到的是缩小过的桌面（150% 下小 1.5 倍），角上的东西会找不到。
 - **锁屏时有一个全屏的锁屏窗口压在一切之上**，真实指针够不着卡片：拖动测试看到它就跳过。
 - **注入过真实指针输入之后，“用户离开了多久”会被打扰**：拖动测试排在全套的最后。
+- **商店应用的父进程不是启动它的那个**：从批处理里启动记事本，记事本（WindowsApps 里的包）的父进程不是 cmd.exe，而是系统激活它时经过的另一个进程——“从程序坞点出去的进程”这条线索对商店应用用不上（豆包那种普通程序、以及“同一文件夹里的同名程序”那条规则管用）。测试“启动器带起来的窗口”（`tie-test`）用字符映射表（charmap.exe，普通的 Win32 程序），不要用记事本。
 - **发布时 `dist\DayouDock.exe` 正在运行就发布不了**：先退出。
 - **从 AI 助手（DSH）的命令里用 `Start-Process` 启动的程序坞，会随助手一起被结束**（2026-12-21 用户关掉助手，程序坞跟着没了）：助手把自己跑的每条命令都放进一个 Windows Job（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，不许脱离），命令里起的进程都在这个 Job 里，助手退出时 Job 关闭、里面的一切一起结束，程序坞自己没任何毛病。所以从助手里启动用户的程序坞只能用 `tools\start-dock.ps1`（让正在运行的 explorer 替它启动：进程的父链和 Job 都在助手之外）；`Restore-UserDock` 也改成这样。WMI 的 `Win32_Process.Create` 从助手里调用会返回“拒绝访问”（返回值 2），不能用。
 - **从助手的 pwsh 里构建发布**：`bash` 解析到 WSL 的 bash（没有 cygpath，`tools/dn.sh` 跑不起来），`C:\Program Files\dotnet\dotnet.exe` 是另一个宿主（退出码 -2147450725）。直接用 `& "$env:USERPROFILE\.dotnet\dotnet.exe" publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist`。
