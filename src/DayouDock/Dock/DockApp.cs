@@ -28,8 +28,7 @@ internal enum Cmd : uint
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
     HideTaskbar,
     ClockToggle, ClockNight,
-    TodoToggle, TodoClearDone, TodoItemToggle, TodoItemDelete,
-    ClockBackToDefault, TodoBackToDefault,
+    ClockBackToDefault,
     CalendarToggle, CalendarBackToDefault,
     /// <summary>From here on: a time zone in the menu as it was shown (see <see cref="_zoneMenu"/>).</summary>
     ClockZoneBase = 1000,
@@ -43,29 +42,27 @@ internal enum Cmd : uint
 internal sealed class DockApp : IDisposable
 {
     private const float Quarter = 0.25f;
-    private const float Influence = 2.0f;                    // slots over which magnification fades out
+    private const float Influence = 1.4f;                    // slots over which magnification fades out (a neighbour lifts by a tenth, not by a third)
     private const float ScaleTau = 0.032f, MoveTau = 0.07f, SlideTau = 0.055f, TooltipTau = 0.03f;   // seconds
     private const double BounceSeconds = 0.46;
     private const float BounceAmplitude = 0.42f;             // × rest icon size
     private const float TooltipDelay = 0.28f;                // seconds of hover before the label appears
-    private const int DragThreshold = 4;                     // pixels before a press becomes a drag
+    private const int DragThreshold = 4;                     // DIPs before a press becomes a drag (a click is a click on every screen)
     private const int LaunchTimeoutMs = 2200;
     private const int PeekHoldMs = 320;
-    private const int WireHoldMs = 600;                      // after the pointer left the screen edge: time to cross the strip the taskbar slides into
-    private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start): time enough to reach it
-    private const int EdgePollMs = 150;                      // only while the pointer rests on the edge wire: is it still there?
+    private const int CornerHoldMs = 1500;                    // after the pointer left the dee button: time to walk from the corner to the dock
+    private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start, a click on the dee button): time enough to reach it
     private const int QuietMs = 10000;                       // no change among the windows for this long: the activity is over
     private const int RefitDelayMs = 3000;                   // the fitted icon size has stayed the same this long: the pictures are made again for it
     private const long TrimGrowthBytes = 4L << 20;           // committed memory grown by this much since the last trim: trim again
     private const int RescanDebounceMs = 70;
     private const int OverlapDebounceMs = 160;               // window drags arrive in bursts; check overlap less often
     private const int GlassPad = 80;                         // wallpaper margin sampled around the window
-    private const int TaskbarCorner = 160;                   // of the bottom edge, at its right end: where the hiding Windows taskbar comes out
     private const uint WM_POWERBROADCAST = 0x0218, PBT_APMRESUMEAUTOMATIC = 0x0012;
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
 
-    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, Edge = 4, TrimCheck = 5, Tooltip = 6, Refit = 7, LaunchBase = 1000 }
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, TrimCheck = 5, Tooltip = 6, Refit = 7, LaunchBase = 1000 }   // 4 was the edge wire's poll, which is gone
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -114,7 +111,7 @@ internal sealed class DockApp : IDisposable
     private Font? _fontCjk;
     private bool _hasVariableFont;
     private TrayIcon? _tray;
-    private LayeredWindow? _sensor;
+    private DeeButton? _dee;         // the round dee in the corner of the screen while the dock is in
     private AppPicker? _picker;
     private readonly OwnDesktop _desktop;
     private readonly DesktopWidgets _widgets;
@@ -136,7 +133,6 @@ internal sealed class DockApp : IDisposable
 
     // Visibility state
     private bool _overlap, _peeking;
-    private nint _edgeForeground;   // the front window when the pointer touched the edge wire
     private long _trimmedPrivate;   // what this process had committed right after the last trim
     private float _slide = 1f, _slideTarget = 1f;    // 0 = fully in, 1 = fully out
     private double _lastFrame;
@@ -443,27 +439,16 @@ internal sealed class DockApp : IDisposable
         return master;
     }
 
-    /// <summary>A squircle tile with a 3×3 grid of squares: the mark of "all the other apps". Drawn here, like the placeholders.</summary>
+    /// <summary>The brand's dee on a red squircle: the mark of "all the other apps". Drawn here, like the placeholders.</summary>
     private static Bitmap MoreGlyph(int size)
     {
         var master = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
         using var g = Imaging.CreateGraphics(master);
         float side = size * 0.84f, o = (size - side) / 2f;
-        var tile = new RectangleF(o, o, side, side);
-        using var shape = Imaging.Squircle(tile);
-        using var brush = new LinearGradientBrush(tile, Color.FromArgb(255, 132, 156, 255), Color.FromArgb(255, 70, 104, 236), LinearGradientMode.Vertical);
-        g.FillPath(brush, shape);
-        // Nine squares in a 3×3 grid, a little rounded, like a miniature app screen.
-        const int n = 3;
-        float gap = side * 0.085f, cell = (side - (n + 1) * gap) / n;
-        using var dot = new SolidBrush(Color.White);
-        for (int row = 0; row < n; row++)
-            for (int column = 0; column < n; column++)
-            {
-                var square = new RectangleF(tile.X + gap + column * (cell + gap), tile.Y + gap + row * (cell + gap), cell, cell);
-                using var rounded = Imaging.RoundedRect(square, cell * 0.3f);
-                g.FillPath(dot, rounded);
-            }
+        using var shape = Imaging.Squircle(new RectangleF(o, o, side, side));
+        using var red = new SolidBrush(DeeMark.Red);
+        g.FillPath(red, shape);
+        DeeMark.Draw(g, o, o, side, Color.White);
         return master;
     }
 
@@ -576,7 +561,7 @@ internal sealed class DockApp : IDisposable
         _g = new Geometry { Window = window, Plate = plate, Baseline = baseline, MainStart = mainStart, PlateLength = plateLength };
         _window.SetBounds(window.X, window.Y, window.Width, window.Height);
         AssignRestCenters();
-        PositionSensor();
+        UpdateDeeButton();
         if (changed) RebuildGlass();   // the plate moved: re-bake it (the cached wallpaper is reused)
     }
 
@@ -637,16 +622,16 @@ internal sealed class DockApp : IDisposable
     internal Rectangle MonitorArea => _monitorArea;
 
     /// <summary>
-    /// The font of the times of the world clock: meant for figures at a size, from the family Windows uses for its
-    /// own clock (semibold when asked), falling back to a plain weight where those are not installed.
+    /// The font of the times of the world clock: meant for figures at a size, from the light weight of the family
+    /// Windows uses for its own clock, falling back to the regular weight where the light one is not installed.
     /// </summary>
-    internal Font CreateClockFont(float dipPoints, bool semibold = false)
+    internal Font CreateClockFont(float dipPoints)
     {
-        string? family = semibold
-            ? HasFont("Segoe UI Variable Display Semibold") ? "Segoe UI Variable Display Semibold" : HasFont("Segoe UI Semibold") ? "Segoe UI Semibold" : null
+        string? family = HasFont("Segoe UI Variable Display Light") ? "Segoe UI Variable Display Light"
             : HasFont("Segoe UI Variable Display") ? "Segoe UI Variable Display" : null;
         if (family is null) return CreateFont("0123456789", dipPoints, FontStyle.Bold);
-        return new Font(family, dipPoints * _m.Dpi * 72f / 96f, FontStyle.Regular, GraphicsUnit.Point);
+        // In pixels at the monitor's DPI (see CreateFont for why not points).
+        return new Font(family, dipPoints * _m.Dpi, FontStyle.Regular, GraphicsUnit.Pixel);
     }
 
     /// <summary>Decodes and blurs the wallpaper of the whole monitor, unless the cached one is still the right picture.</summary>
@@ -669,33 +654,30 @@ internal sealed class DockApp : IDisposable
         _blurRadius = radius;
     }
 
-    private void PositionSensor()
+    /// <summary>
+    /// The dee button goes to the bottom right corner of the work area, above the strip the taskbar slides into. It is
+    /// shown only while the dock is in: a window covers it, or the mode is edge hiding. With the dock always shown
+    /// there is nothing to call in, and the corner stays clear.
+    /// </summary>
+    private void UpdateDeeButton()
     {
-        if (_sensor is null)
+        if (_dee is null)
         {
-            _sensor = new LayeredWindow(0, 0, 2, 2);
-            _sensor.MessageHandler = OnSensorMessage;
+            _dee = new DeeButton();
+            _dee.Touched += OnDeeTouched;
         }
-        Rectangle screen = _monitorArea;
-        // When the Windows taskbar hides itself along the same edge as the dock, the last stretch of that edge is
-        // left to it: the pointer there brings the taskbar out, anywhere else along the edge it brings the dock out.
-        bool shared = _config.Edge == DockEdge.Bottom && Taskbar.AutoHides() && Win32.TaskbarEdge() == 3;
-        Rectangle rect = _config.Edge switch
-        {
-            DockEdge.Left => new Rectangle(screen.Left, screen.Top, 2, screen.Height),
-            DockEdge.Right => new Rectangle(screen.Right - 2, screen.Top, 2, screen.Height),
-            _ => new Rectangle(screen.Left, screen.Bottom - 2, screen.Width - (shared ? TaskbarCorner : 0), 2),
-        };
-        if (_sensor.Bounds != rect)
-        {
-            _sensor.SetBounds(rect.X, rect.Y, rect.Width, rect.Height);
-            // Alpha 1 is invisible to the eye but still hit-testable: a "trip wire" along the screen edge.
-            using var g = _sensor.BeginDraw();
-            g.Clear(Color.FromArgb(1, 0, 0, 0));
-            _sensor.Present();
-        }
-        bool needed = _config.ShowMode == ShowMode.AutoHide || (_config.ShowMode == ShowMode.SmartHide && _overlap);
-        if (needed) { _sensor.Show(); _sensor.BringToTop(); } else _sensor.Hide();   // in front of the taskbar's exposed strip
+        _dee.Place(_workArea);
+        bool wanted = _config.ShowMode != ShowMode.Always && _slideTarget > 0.5f;
+        if (wanted) _dee.Show(); else _dee.Hide();
+    }
+
+    /// <summary>The pointer came onto the dee button, or clicked it: the dock comes out, and stays out long enough to be reached.</summary>
+    private void OnDeeTouched(bool clicked)
+    {
+        if (!_peeking) Log.Info("dee button: the dock comes out");
+        _peeking = true;
+        UpdateVisibility();
+        ArmPeekTimer(clicked ? ShowHoldMs : CornerHoldMs);
     }
 
     // ---------------------------------------------------------------- running apps & visibility
@@ -714,9 +696,6 @@ internal sealed class DockApp : IDisposable
     {
         SyncWindows();
         UpdateOverlap();
-        // The taskbar comes out in front of the edge sensor when it is called for; once it has gone away again, the
-        // sensor goes back in front of its exposed strip, so that the edge still brings the dock out.
-        if (_sensor is { Visible: true }) _sensor.BringToTop();
         // Once the windows have stopped changing, what the activity left behind may be given back (see OnTimer).
         Win32.SetTimer(_window.Handle, (nint)TimerId.TrimCheck, QuietMs, 0);
     }
@@ -803,7 +782,7 @@ internal sealed class DockApp : IDisposable
         if (overlap == _overlap) return;
         _overlap = overlap;
         Log.Info($"overlap -> {overlap}");
-        if (!overlap) _peeking = false;
+        if (!overlap && _config.ShowMode == ShowMode.SmartHide) _peeking = false;   // the window that hid the plate is gone; in edge hiding only the timer or the pointer decides
         UpdateVisibility();
     }
 
@@ -823,7 +802,7 @@ internal sealed class DockApp : IDisposable
             Render();
             _window.Show();
         }
-        PositionSensor();
+        UpdateDeeButton();
         _pump.RequestFrame();
     }
 
@@ -839,22 +818,6 @@ internal sealed class DockApp : IDisposable
         _peeking = true;
         UpdateVisibility();
         ArmPeekTimer(ShowHoldMs);
-    }
-
-    /// <summary>
-    /// Whether the pointer is on the stretch of the screen's edge that the wire covers. With a taskbar that hides itself
-    /// along that edge, the pointer resting there has brought the taskbar out over the wire: it is still "on the edge".
-    /// </summary>
-    private bool PointerOnTheEdge()
-    {
-        Win32.GetCursorPos(out POINT p);
-        Rectangle wire = _sensor!.Bounds;
-        return _config.Edge switch
-        {
-            DockEdge.Left => p.X <= wire.Right && p.Y >= wire.Top && p.Y < wire.Bottom,
-            DockEdge.Right => p.X >= wire.Left && p.Y >= wire.Top && p.Y < wire.Bottom,
-            _ => p.Y >= wire.Top && p.X >= wire.Left && p.X < wire.Right,
-        };
     }
 
     // ---------------------------------------------------------------- messages
@@ -874,10 +837,7 @@ internal sealed class DockApp : IDisposable
         // Development aid: the minute of the widgets on our desktop, now; wParam 1 paints even where a window covers them.
         if (msg == WM_APP.WidgetTick) { Log.Info($"widget tick: {_widgets.Tick(wParam != 0)}"); return 0; }
         if (msg == WM_APP.ZoneToggle) { Log.Info(_widgets.ToggleZone(_zoneToToggle)); return 0; }
-        // Development aid: open the box a to-do is typed in, as a click on its line does.
-        if (msg == WM_APP.TodoEdit) { Log.Info(_widgets.OpenTodoEdit()); return 0; }
-        if (msg == WM_APP.TodoType) { Log.Info(_widgets.TypeTodo(_todoToType)); return 0; }
-        if (msg == WM_APP.CardHome) { Log.Info(BackToTheDefault(wParam == 0 ? "clock" : wParam == 1 ? "todo" : "calendar")); return 0; }
+        if (msg == WM_APP.CardHome) { Log.Info(BackToTheDefault(wParam == 0 ? "clock" : "calendar")); return 0; }
         // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
         if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
@@ -913,12 +873,6 @@ internal sealed class DockApp : IDisposable
                     _zoneToToggle = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
                     Win32.PostMessageW(_window.Handle, WM_APP.ZoneToggle, 0, 0);
                 }
-                else if (Marshal.ReadIntPtr(lParam) == 3 && Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size) != 0)
-                {
-                    // Development aid: type a to-do into the box and press Enter, as the keyboard would.
-                    _todoToType = Marshal.PtrToStringUni(Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size)) ?? "";
-                    Win32.PostMessageW(_window.Handle, WM_APP.TodoType, 0, 0);
-                }
                 else if ((Marshal.ReadIntPtr(lParam) == 5 || Marshal.ReadIntPtr(lParam) == 6) && Marshal.ReadIntPtr(lParam, 2 * IntPtr.Size) != 0)
                 {
                     // Development aid: what the app sheet's search field says ("ptype:sap"), or a letter of its index to go to ("pletter:Q").
@@ -952,8 +906,6 @@ internal sealed class DockApp : IDisposable
     private SystemChange _pendingChanges;
     private string _snapshotPrefix = "";
     private string _zoneToToggle = "";   // the time zone a development aid asked to add or remove (see WM_COPYDATA)
-    private string _todoToType = "";     // what a development aid asked to type into the box a to-do is typed in
-    private Guid? _todoMenuItem;         // the to-do item the menu that is up is about
     private string _searchToType = "";   // what a development aid asked the app sheet to look for (see WM_COPYDATA)
     private string _letterToJump = "";   // the letter of the app sheet's index it asked to go to
 
@@ -986,26 +938,6 @@ internal sealed class DockApp : IDisposable
         if (heavy) TrimSoon();
     }
 
-    private nint? OnSensorMessage(uint msg, nint wParam, nint lParam)
-    {
-        switch (msg)
-        {
-            case WM.MOUSEMOVE:
-                // The pointer touched the wire along the screen's edge. The dock sits a taskbar's height above it, so
-                // the pointer is not in the dock: the dock stays out for as long as the pointer rests on the edge.
-                if (!_peeking) { _peeking = true; UpdateVisibility(); }
-                Win32.KillTimer(_window.Handle, (nint)TimerId.Peek);
-                Win32.SetTimer(_window.Handle, (nint)TimerId.Edge, EdgePollMs, 0);
-                _edgeForeground = Win32.GetForegroundWindow();
-                return 0;
-            case WM.MOUSELEAVE:
-                // Not used: the taskbar sliding out over the wire makes the pointer "leave" although it did not move.
-                // The edge timer (see OnTimer) is what tells when the pointer is really off the edge.
-                return 0;
-        }
-        return null;
-    }
-
     private void OnTray(nint wParam, nint lParam)
     {
         uint evt = (uint)(lParam & 0xFFFF);
@@ -1036,16 +968,8 @@ internal sealed class DockApp : IDisposable
         else if (id == (int)TimerId.Peek)
         {
             Win32.KillTimer(hwnd, id);
-            if (!_mouseInside) { _peeking = false; UpdateVisibility(); }
-        }
-        else if (id == (int)TimerId.Edge)
-        {
-            // On the edge wire, or in the dock: the dock stays out, and the pointer is asked again shortly. Another
-            // window coming to the front (the Start menu, say) ends it: the dock must not lie over that.
-            if (Win32.GetForegroundWindow() == _edgeForeground && (PointerOnTheEdge() || _mouseInside)) return;
-            // Off the edge: the dock goes back in a moment, unless the pointer reaches it.
-            Win32.KillTimer(hwnd, id);
-            ArmPeekTimer(WireHoldMs);
+            // Still on the dee button, or in the dock: the dock stays out (the button asks again on every move).
+            if (!_mouseInside && _dee?.UnderPointer() != true) { _peeking = false; UpdateVisibility(); }
         }
         else if (id == (int)TimerId.Trim)
         {
@@ -1162,9 +1086,8 @@ internal sealed class DockApp : IDisposable
         {
             _mouseInside = true;
             Win32.KillTimer(_window.Handle, (nint)TimerId.Peek);
-            Win32.KillTimer(_window.Handle, (nint)TimerId.Edge);
         }
-        if (_pressed && !_dragging && MathF.Abs(p.X - _pressPoint.X) + MathF.Abs(p.Y - _pressPoint.Y) >= DragThreshold) BeginDrag();
+        if (_pressed && !_dragging && MathF.Abs(p.X - _pressPoint.X) + MathF.Abs(p.Y - _pressPoint.Y) >= DragThreshold * _m.Dpi) BeginDrag();
 
         if (_dragging) { DragTo(along, p); return; }
 
@@ -1587,8 +1510,8 @@ internal sealed class DockApp : IDisposable
         {
             _fontBadge?.Dispose();
             _fontBadgePx = discPx;
-            // GDI+ resolves points against 96 DPI: the pixel size is converted by hand.
-            _fontBadge = new Font("Segoe UI", discPx * 0.74f * 72f / 96f, FontStyle.Bold, GraphicsUnit.Point);
+            // In pixels at the disc's size (see CreateFont for why not points).
+            _fontBadge = new Font("Segoe UI", discPx * 0.74f, FontStyle.Bold, GraphicsUnit.Pixel);
         }
         return _fontBadge;
     }
@@ -1599,8 +1522,8 @@ internal sealed class DockApp : IDisposable
         string family = cjk ? "Microsoft YaHei UI" : (_hasVariableFont ? "Segoe UI Variable Text" : "Segoe UI");
         if (cjk && _fontCjk is { } cjkFont) return cjkFont;
         if (!cjk && _fontLatin is { } latinFont) return latinFont;
-        float points = 12f * _m.Dpi * 72f / 96f;   // GDI+ resolves points against 96 DPI: scale explicitly
-        var font = new Font(family, points, FontStyle.Regular, GraphicsUnit.Point);
+        // In pixels at the monitor's DPI (see CreateFont for why not points).
+        var font = new Font(family, 12f * _m.Dpi, FontStyle.Regular, GraphicsUnit.Pixel);
         if (cjk) _fontCjk = font; else _fontLatin = font;
         return font;
     }
@@ -1783,34 +1706,9 @@ internal sealed class DockApp : IDisposable
         menu.Separator();
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: true);
         menu.Submenu("世界时钟", AppendClockMenu);
-        menu.Submenu("待办", AppendTodoMenu);
         menu.Submenu("日历", AppendCalendarMenu);
         menu.Submenu("设置", AppendSettings);
         RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
-    }
-
-    /// <summary>The menu of the to-do list: about one item when <paramref name="item"/> is one, else about the list.</summary>
-    internal void ShowTodoMenu(Point at, Guid? item)
-    {
-        using var menu = new MenuBuilder();
-        if (item is { } id && _widgets.Todo(id) is { } todo)
-        {
-            menu.Item(Cmd.TodoItemToggle, todo.Done ? "改回未完成" : "标记为已完成");
-            menu.Item(Cmd.TodoItemDelete, "删除这一项");
-            menu.Separator();
-        }
-        AppendTodoMenu(menu);
-        menu.Separator();
-        AppendSettings(menu);
-        _todoMenuItem = item;
-        RunCommand(menu.Show(_window.Handle, at.X, at.Y), null);
-    }
-
-    private void AppendTodoMenu(MenuBuilder menu)
-    {
-        menu.Item(Cmd.TodoToggle, "显示待办", isChecked: _config.Todo.Enabled);
-        if (_config.Todo.Place is not null) menu.Item(Cmd.TodoBackToDefault, "放回默认位置");
-        menu.Item(Cmd.TodoClearDone, "清除已完成的待办");
     }
 
     /// <summary>The menu of the world clock card. The card's window never takes the focus, so the dock's window hosts it.</summary>
@@ -2051,14 +1949,28 @@ internal sealed class DockApp : IDisposable
     /// <summary>The wallpaper, sharp and at full resolution, for the given part of the screen (pictures for development).</summary>
     internal Bitmap RenderWallpaper(Rectangle region) => Wallpaper.Render(region, CurrentWallpaper(), 1f, 0);
 
-    /// <summary>Font of the dock's families for a text: CJK glyphs come from YaHei, everything else from Segoe. <paramref name="dipPoints"/> is the size at 96 DPI.</summary>
-    internal Font CreateFont(string text, float dipPoints, FontStyle style = FontStyle.Regular)
-    {
-        bool cjk = text.Any(c => c >= 0x2E80);
-        string family = cjk ? "Microsoft YaHei UI" : (_hasVariableFont ? "Segoe UI Variable Text" : "Segoe UI");
-        // GDI+ resolves points against 96 DPI: scale explicitly.
-        return new Font(family, dipPoints * _m.Dpi * 72f / 96f, style, GraphicsUnit.Point);
-    }
+    /// <summary>
+    /// Font of the dock's families for a text: CJK glyphs come from YaHei, everything else from Segoe.
+    /// <paramref name="dipPoints"/> is the size at 96 DPI. The size is in pixels at the DPI of the monitor, never in
+    /// points: GDI+ resolves points against the resolution of the surface it draws on, and a bitmap made by a
+    /// DPI-aware process carries the screen's DPI — a size in points scaled by the DPI came out twice too large at
+    /// 200 % (every card's text fat and cramped).
+    /// </summary>
+    internal Font CreateFont(string text, float dipPoints, FontStyle style = FontStyle.Regular) =>
+        new(Family(text, light: false), dipPoints * _m.Dpi, style, GraphicsUnit.Pixel);
+
+    /// <summary>
+    /// The same for the text of a card on our desktop, in the light weights: the cards are pale glass that shows the
+    /// wallpaper, and regular figures at their size stood on it like stamps. The regular weight stands in where the
+    /// light one is not installed.
+    /// </summary>
+    internal Font CreateCardFont(string text, float dipPoints, FontStyle style = FontStyle.Regular) =>
+        new(Family(text, light: true), dipPoints * _m.Dpi, style, GraphicsUnit.Pixel);
+
+    private string Family(string text, bool light) => text.Any(c => c >= 0x2E80)
+        ? light && HasFont("Microsoft YaHei UI Light") ? "Microsoft YaHei UI Light" : "Microsoft YaHei UI"
+        : light && HasFont("Segoe UI Variable Text Light") ? "Segoe UI Variable Text Light"
+        : _hasVariableFont ? "Segoe UI Variable Text" : "Segoe UI";
 
     /// <summary>
     /// A frosted sheet for another window of the dock: <paramref name="sheet"/> (window pixels, inside a window at
@@ -2069,15 +1981,15 @@ internal sealed class DockApp : IDisposable
         Bake(windowBounds, sheet, _style with { CornerRadius = cornerRadiusDip, ShadowOpacity = 0.34f, ShadowOffset = 12f, ShadowBlur = 28f });
 
     /// <summary>
-    /// The glass for a small card lying on our desktop (see WidgetWindow). Calmer than the plate: more tint and far
-    /// less grain, so that the text on it stands on even ground whatever the wallpaper is like behind it; a close,
-    /// soft shadow.
+    /// The glass for a small card lying on our desktop (see WidgetWindow): a light frost, so that the wallpaper reads
+    /// through it (a tint of white at 146 over 130, a little more grain than the plate so that it does not look like a
+    /// hole cut in the picture), a thin edge, and a close, soft shadow.
     /// </summary>
     internal Bitmap BuildCard(Rectangle windowBounds, RectangleF card, float cornerRadiusDip) =>
         Bake(windowBounds, card, _style with
         {
-            CornerRadius = cornerRadiusDip, TintTop = 208, TintBottom = 192, Sheen = 10, Noise = 0.014f,
-            Border = _style.Dark ? 64 : 44,
+            CornerRadius = cornerRadiusDip, TintTop = 146, TintBottom = 130, Sheen = 14, Noise = 0.022f,
+            Border = _style.Dark ? 56 : 36,
             ShadowOpacity = 0.28f, ShadowOffset = 4f, ShadowBlur = 14f,
         });
 
@@ -2181,7 +2093,6 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: _config.Desktop.Enabled);
         menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
         menu.Submenu("世界时钟", AppendClockMenu);
-        menu.Submenu("待办", AppendTodoMenu);
         menu.Submenu("日历", AppendCalendarMenu);
         AppendSettings(menu);
         menu.Separator();
@@ -2199,9 +2110,9 @@ internal sealed class DockApp : IDisposable
         });
         menu.Submenu("显示方式", sub =>
         {
-            sub.Item(Cmd.ModeSmart, "智能隐藏（被窗口挡住时自动让开）", _config.ShowMode == ShowMode.SmartHide);
+            sub.Item(Cmd.ModeSmart, "智能隐藏（被窗口挡住时让开，碰角落的 d 弹出）", _config.ShowMode == ShowMode.SmartHide);
             sub.Item(Cmd.ModeAlways, "始终显示", _config.ShowMode == ShowMode.Always);
-            sub.Item(Cmd.ModeAuto, "贴边隐藏（鼠标碰屏幕边缘弹出）", _config.ShowMode == ShowMode.AutoHide);
+            sub.Item(Cmd.ModeAuto, "贴边隐藏（收进角落的 d，碰它弹出）", _config.ShowMode == ShowMode.AutoHide);
         });
         menu.Submenu("图标大小", sub =>
         {
@@ -2296,23 +2207,13 @@ internal sealed class DockApp : IDisposable
             case Cmd zone when (int)zone >= (int)Cmd.ClockZoneBase && (int)zone - (int)Cmd.ClockZoneBase < _zoneMenu.Count:
                 ToggleClockZone(_zoneMenu[(int)zone - (int)Cmd.ClockZoneBase]);
                 break;
-            case Cmd.TodoToggle:
-                _config.Todo.Enabled = !_config.Todo.Enabled;
-                _config.Save();
-                ApplyDesktop();
-                break;
-            case Cmd.TodoClearDone: _widgets.ClearDoneTodos(); break;
             case Cmd.CalendarToggle:
                 _config.Calendar.Enabled = !_config.Calendar.Enabled;
                 _config.Save();
                 ApplyDesktop();
                 break;
             case Cmd.CalendarBackToDefault: Log.Info(BackToTheDefault("calendar")); break;
-            case Cmd.ClockBackToDefault or Cmd.TodoBackToDefault:
-                BackToTheDefault(cmd == Cmd.ClockBackToDefault ? "clock" : "todo");
-                break;
-            case Cmd.TodoItemToggle when _todoMenuItem is { } todoId: _widgets.ToggleTodo(todoId); break;
-            case Cmd.TodoItemDelete when _todoMenuItem is { } deadId: _widgets.RemoveTodo(deadId); break;
+            case Cmd.ClockBackToDefault: Log.Info(BackToTheDefault("clock")); break;
             case Cmd.ItemShowInFolder when item is not null:
                 var sei = new SHELLEXECUTEINFO
                 {
@@ -2342,7 +2243,6 @@ internal sealed class DockApp : IDisposable
     internal string BackToTheDefault(string card)
     {
         if (card == "clock") _config.WorldClock.Place = null;
-        else if (card == "todo") _config.Todo.Place = null;
         else if (card == "calendar") _config.Calendar.Place = null;
         else return $"no card is called '{card}'";
         _config.Save();
@@ -2372,7 +2272,7 @@ internal sealed class DockApp : IDisposable
         _running.Dispose();
         _pump.Dispose();
         _picker?.Dispose();
-        _sensor?.Dispose();
+        _dee?.Dispose();
         _widgets.Dispose();
         _desktop.Dispose();   // the Windows desktop is showing again from here on
         _window.Dispose();
@@ -2428,7 +2328,7 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>Off-screen preview for development: settles the hover animation and saves the composed surface.</summary>
-    public void Preview(string path, int hoverIndex, int extraRunning = 0, IReadOnlyList<(string Card, float X, float Y)>? carried = null, (string Card, int Line, int X, int Y)? hovered = null)
+    public void Preview(string path, int hoverIndex, int extraRunning = 0, IReadOnlyList<(string Card, float X, float Y)>? carried = null, (string Card, int X, int Y)? hovered = null)
     {
         while (_iconQueue.Count > 0) LoadNextIcon();   // an off-screen picture should show the finished dock
         if (extraRunning > 0) AddExampleRunningApps(extraRunning);
@@ -2451,7 +2351,7 @@ internal sealed class DockApp : IDisposable
         _widgets.Previewing = true;
         _widgets.Apply();
         foreach ((string card, float x, float y) in carried ?? []) Log.Info(_widgets.Carry(card, x, y));
-        if (hovered is { } on) Log.Info(_widgets.Hover(on.Card, on.Line, on.X, on.Y));
+        if (hovered is { } on) Log.Info(_widgets.Hover(on.Card, on.X, on.Y));
         SnapshotTo(path);
     }
 
