@@ -1,8 +1,9 @@
 # The edge strip: while the dock is hidden by edge hiding (or by a window), a strip along the bottom edge of the screen
-# feels the pointer, under the middle of the dock, although nothing is to be seen there (its picture is at an opacity
-# of 1/255). A pointer that rests in the strip brings the dock out without a click, and the dock stays out while the
+# feels the pointer, as long as the dock, although nothing is to be seen there (its picture is at an opacity of
+# 1/255). A pointer that rests in the strip brings the dock out without a click, and the dock stays out while the
 # pointer rests there; a pass along the edge is gone before the dwell is over and brings nothing out; the taskbar
-# does not slide out under it; once the pointer leaves the strip and the dock, the dock goes back; and the strip
+# does not slide out under it, and the edge beyond the strip's ends is left to the taskbar; once the pointer leaves
+# the strip and the dock, the dock goes back; and the strip
 # costs nothing while idle. A touch or a click as a message does nothing: the pointer is not really there. Bringing
 # the dock out needs the real pointer, so that step moves it with SetCursorPos (which is not input: the check that
 # the user is away is not disturbed) and is skipped while the screen is locked. The dock runs with a configuration of
@@ -117,7 +118,7 @@ try {
     $locked = Screen-IsLocked
     "the screen is locked: $locked   (the steps with the real pointer are skipped then)"
 
-    # 1. The strip is there, under the middle of the dock, at the bottom edge of the screen, felt by the pointer and not seen.
+    # 1. The strip is there, as long as the dock, at the bottom edge of the screen, felt by the pointer and not seen.
     $h = Get-EdgeWindow
     $r = Get-Rect $h
     $dock = Get-Rect ([EdgeNative]::FindWindowW('DayouDock.LayeredWindow', 'DayouDock'))
@@ -127,7 +128,7 @@ try {
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
     $stripMid = [int](($r.Left + $r.Right) / 2); $dockMid = [int](($dock.Left + $dock.Right) / 2)
     $taskbarParks = $tb0.Top -ge ($sc.Bottom - 4)
-    "strip found: $($h -ne [IntPtr]::Zero); window $($r.Left),$($r.Top) ${w}x${ht} px, visible $([EdgeNative]::IsWindowVisible($h)); its middle at x=$stripMid, the dock window's at x=$dockMid; its bottom edge $($sc.Bottom - $r.Bottom) px from the screen's bottom, the work area's bottom $($sc.Bottom - $wa.Bottom) px from it; the taskbar $($tb0.Top),$($tb0.Bottom)   (expected: found and visible; middles within 2 px; thickness 6 px at 150% and 8 at 200%; length half the plate's, 360 px at least; bottom edge flush with the screen's bottom when the taskbar hides itself, with the work area's bottom otherwise)"
+    "strip found: $($h -ne [IntPtr]::Zero); window $($r.Left),$($r.Top) ${w}x${ht} px, visible $([EdgeNative]::IsWindowVisible($h)); its middle at x=$stripMid, the dock window's at x=$dockMid (the dock window is $($dock.Right - $dock.Left) px wide, the shadow included); its bottom edge $($sc.Bottom - $r.Bottom) px from the screen's bottom, the work area's bottom $($sc.Bottom - $wa.Bottom) px from it; the taskbar $($tb0.Top),$($tb0.Bottom)   (expected: found and visible; middles within 2 px; thickness 6 px at 150% and 8 at 200%; as long as the plate, so a little shorter than the dock window and 360 px at least; bottom edge flush with the screen's bottom when the taskbar hides itself, with the work area's bottom otherwise)"
     $px = $r.Left + 8; $py = $r.Top + [int]$ht / 2
     "the pointer reaches the strip at its left end: $(Point-IsOnTheStrip $px $py)   (expected True: a pixel with no opacity at all would let it through)"
     $pic = Get-EdgePicture 'edge-1-idle'
@@ -173,6 +174,30 @@ try {
         Start-Sleep -Milliseconds 1500
         "   1.5 s after the pointer left: $(Get-Visibility); the strip is visible: $([EdgeNative]::IsWindowVisible($h))   (expected hidden; True)"
         Assert-UserStillAway 'walk'
+
+        # 5b. The strip is as long as the dock: the pointer on the bottom edge under the dock's left end (beyond what
+        #     the middle half of the dock would cover) brings the dock out and not the taskbar. The edge just beyond
+        #     the strip is the taskbar's: the dock stays in there (what the taskbar does there is Windows' own business,
+        #     printed only).
+        $summons0 = Get-SummonsCount
+        $endX = $r.Left + 6
+        [void][EdgeNative]::SetCursorPos($endX, $r.Bottom - 2)
+        $sw.Restart()
+        $out5 = Wait-Log 'visibility -> shown' 3000
+        $tb5 = Get-TaskbarRect
+        "pointer under the dock's left end (x=$endX, $($stripMid - $endX) px left of the strip's middle): the dock came out: $out5, after $($sw.ElapsedMilliseconds) ms; summons: $((Get-SummonsCount) - $summons0); the taskbar $($tb5.Top),$($tb5.Bottom)   (expected True within a few hundred ms; 1; as before: parked)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 1500
+        "   back, 1.5 s later: $(Get-Visibility)   (expected hidden)"
+        $summons0 = Get-SummonsCount
+        $beyond = $r.Left - 60
+        [void][EdgeNative]::SetCursorPos($beyond, $sc.Bottom - 1)
+        Start-Sleep -Milliseconds 800
+        $tb6 = Get-TaskbarRect
+        "pointer on the bottom edge 60 px beyond the strip's left end: $(Get-Visibility); summons: $((Get-SummonsCount) - $summons0); the taskbar $($tb6.Top),$($tb6.Bottom)   (expected hidden; 0; the taskbar's to wake: its top well above the screen's bottom, or still parked if Windows is slow about it)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 1500
+        Assert-UserStillAway 'ends'
     }
 
     # 6. A pass along the edge: the pointer in the strip and gone before the dwell is over brings nothing out.
