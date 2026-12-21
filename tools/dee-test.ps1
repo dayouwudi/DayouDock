@@ -1,5 +1,6 @@
 # The corner: while the dock is hidden by edge hiding, a patch of 96 DIP in the corner of the screen feels the pointer
-# although nothing is to be seen there; the red d shows only while the pointer is in the patch, a click brings the dock
+# (and runs on past the work area to the screen's edge and corner, over the strip where the taskbar parks), although
+# nothing is to be seen there; the red d shows only while the pointer is in the patch, a click brings the dock
 # out and keeps it out 2.5 s, the pointer can walk in from the corner, and the patch costs nothing while idle. A touch
 # no longer brings the dock out. Clicks and touches are messages, so they work while the screen is locked; seeing the d
 # needs the real pointer, so those steps move it with SetCursorPos (which is not input: the check that the user is away
@@ -102,7 +103,11 @@ try {
     $r = Get-Rect $h
     $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
-    "patch found: $($h -ne [IntPtr]::Zero); window $($r.Left),$($r.Top) ${w}x${ht} px, its right edge $($wa.Right - $r.Right) px from the work area's right and its bottom $($wa.Bottom - $r.Bottom) px from the screen's bottom; work area $($wa.Width)x$($wa.Height)   (expected: found; a square of 96 DIP, 192 px at 200% and 144 px at 150%; flush with the right edge; the bottom gap is the hidden taskbar's strip)"
+    "patch found: $($h -ne [IntPtr]::Zero); window $($r.Left),$($r.Top) ${w}x${ht} px, its right edge $($wa.Right - $r.Right) px from the work area's right and its bottom $($wa.Bottom - $r.Bottom) px from the work area's bottom; work area $($wa.Width)x$($wa.Height)   (expected: found; 96 DIP square at the work area's corner and on down to the screen's bottom, the strip of the hidden taskbar included: 192x288 px at 200% and 144x216 at 150%; flush with the right edge; its bottom as far below the work area as the screen is)"
+    $sc = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $tb = [DeeNative]::FindWindowW('Shell_TrayWnd', $null)
+    $tb0 = Get-Rect $tb
+    "   the screen is $($sc.Width)x$($sc.Height); the taskbar $($tb0.Left),$($tb0.Top) $($tb0.Right - $tb0.Left)x$($tb0.Bottom - $tb0.Top)   (expected: the patch's bottom edge at the screen's bottom $($sc.Bottom); the taskbar parked at the screen's bottom)"
     "at rest: $(Get-DeePicture 'dee-1-idle')   (expected not shown)"
     Assert-UserStillAway 'patch'
 
@@ -126,6 +131,21 @@ try {
         Assert-UserStillAway 'pointer'
     }
 
+    # 3b. The pointer thrown into the very corner of the screen, the strip where the taskbar parks: the patch reaches
+    #     there too, so the d shows, the dock stays hidden and the taskbar does not slide out.
+    if (-not $locked) {
+        [void][DeeNative]::SetCursorPos($sc.Right - 1, $sc.Bottom - 1)
+        Start-Sleep -Milliseconds 400
+        "pointer in the very corner of the screen, 0.4 s: $(Get-DeePicture 'dee-3b-corner')   (expected shown, step 3 of 3)"
+        $tb1 = Get-Rect $tb
+        "   the taskbar: $($tb1.Left),$($tb1.Top) $($tb1.Right - $tb1.Left)x$($tb1.Bottom - $tb1.Top)   (expected as before, parked)"
+        "   dock: $(Get-Visibility)   (expected hidden)"
+        [void][DeeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 400
+        "pointer back where it was, 0.4 s: $(Get-DeePicture 'dee-3b-gone')   (expected not shown)"
+        Assert-UserStillAway 'corner'
+    }
+
     # 4. A click brings the dock out and keeps it out 2.5 s; the patch is not there while the dock is out.
     [void](Send-Dee 0x0202)
     Start-Sleep -Milliseconds 600
@@ -136,10 +156,10 @@ try {
     "3.8 s after a click: $(Get-Visibility); the patch is visible: $([DeeNative]::IsWindowVisible($h))   (expected hidden; True)"
     Assert-UserStillAway 'click'
 
-    # 5. The pointer walks in from the corner: a click on the d, then the pointer goes up into the dock; the dock stays
-    #    out while the pointer is in it and goes back once it leaves.
+    # 5. The pointer walks in from the corner, onto the d at the work area's corner: a click, then the pointer goes up
+    #    into the dock; the dock stays out while the pointer is in it and goes back once it leaves.
     if (-not $locked) {
-        [void][DeeNative]::SetCursorPos([int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2))
+        [void][DeeNative]::SetCursorPos($r.Right - 8, $r.Top + 8)
         Start-Sleep -Milliseconds 300
         [void](Send-Dee 0x0202)
         Start-Sleep -Milliseconds 600
