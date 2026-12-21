@@ -21,7 +21,7 @@ namespace DayouDock.Dock;
 /// </summary>
 internal sealed unsafe class DeeButton : IDisposable
 {
-    private const float Patch = 96;   // DIPs: the square of the work area's corner that feels the pointer
+    private const float Patch = 96;   // DIPs: the square of the work area's corner that feels the pointer; the patch goes on from there to the edges of the screen
     private const float Diameter = 40, FromEdge = 16, Margin = 10;   // DIPs: the disc, its distance from the corner, room for its shadow
     private const float ShadowOpacity = 0.28f;
     private const int FadeSteps = 3, FadeStepMs = 45;   // the dee comes and goes in about 135 ms
@@ -29,6 +29,7 @@ internal sealed unsafe class DeeButton : IDisposable
 
     private readonly LayeredWindow _window;
     private Bitmap? _picture;   // the disc with its shadow and its mark, opaque; the fade scales it when it is painted
+    private Point _corner;      // the corner of the work area, in the window: the disc sits up and left of it, clear of the taskbar's strip
     private bool _placed;
     private int _fade;          // +1: the dee is coming, -1: it is going, 0: neither
     private int _step;          // how far the fade is: 0 (nothing to see) to FadeSteps (the dee is fully there)
@@ -42,15 +43,20 @@ internal sealed unsafe class DeeButton : IDisposable
         _window.MessageHandler = OnMessage;
     }
 
-    /// <summary>Puts the corner in the bottom right of the work area (screen pixels); draws it when it is new or moved.</summary>
-    public void Place(Rectangle workArea)
+    /// <summary>Puts the corner in the bottom right of the work area (screen pixels) and draws it when it is new or moved.
+    /// The patch goes on from the work area's corner to the edges of the screen (screen pixels): a pointer flung into the corner
+    /// lands there, in the strip a hidden taskbar takes, and the patch keeps that strip to itself while the pointer is in it.
+    /// The dee sits FromEdge from the work area's corner, above the strip, so the taskbar sliding in does not cover it.</summary>
+    public void Place(Rectangle workArea, Rectangle screen)
     {
         // A window is told the scaling of the screen it lies on, so the first time it goes there before it is sized.
         if (!_placed) _window.SetBounds(workArea.Right - 16, workArea.Bottom - 16, 8, 8);
         int patch = (int)MathF.Round(Patch * _window.DpiScale);
-        var bounds = new Rectangle(workArea.Right - patch, workArea.Bottom - patch, patch, patch);
+        var bounds = new Rectangle(workArea.Right - patch, workArea.Bottom - patch,
+            patch + Math.Max(0, screen.Right - workArea.Right), patch + Math.Max(0, screen.Bottom - workArea.Bottom));
         if (_placed && _window.Bounds == bounds) return;
         _window.SetBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height);
+        _corner = new Point(workArea.Right - bounds.X, workArea.Bottom - bounds.Y);
         _picture?.Dispose();
         _picture = MakePicture();
         Paint();
@@ -98,8 +104,8 @@ internal sealed unsafe class DeeButton : IDisposable
         using var g = Graphics.FromImage(picture);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        // The disc sits in the corner of the patch, FromEdge DIPs from both of its edges; the margin is for the shadow.
-        var disc = new RectangleF(width - fromEdge - diameter, height - fromEdge - diameter, diameter, diameter);
+        // The disc sits FromEdge DIPs up and left of the work area's corner; the margin is for the shadow.
+        var disc = new RectangleF(_corner.X - fromEdge - diameter, _corner.Y - fromEdge - diameter, diameter, diameter);
         DrawShadow(g, disc, width, height, dpi);
         using var red = new SolidBrush(DeeMark.Red);
         g.FillEllipse(red, disc);

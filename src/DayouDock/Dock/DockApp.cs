@@ -666,7 +666,7 @@ internal sealed class DockApp : IDisposable
             _dee = new DeeButton();
             _dee.Clicked += OnDeeClicked;
         }
-        _dee.Place(_workArea);
+        _dee.Place(_workArea, _monitorArea);
         bool wanted = _config.ShowMode != ShowMode.Always && _slideTarget > 0.5f;
         if (wanted) _dee.Arm(); else _dee.Disarm();
     }
