@@ -44,7 +44,7 @@ internal static class Diagnostics
     /// zorder (print the visible top-level windows, front first).
     /// clocktick (what the minute brings the cards on our desktop, now, said in the log)  clockpaint (the same, painted
     /// even where a window covers them)  zone:<time zone> (add a zone to the world clock or take it out, as the menu does)
-    /// place:clock | place:todo | place:calendar (a card back to its default place, as its menu does)
+    /// place:clock | place:calendar (a card back to its default place, as its menu does)
     /// The mouse actions go to the calendar card when their verb starts with "k" (kmove, kclick, kleave).
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
@@ -101,24 +101,6 @@ internal static class Diagnostics
                 finally { Marshal.FreeHGlobal(text); }
                 continue;
             }
-            if (verb == "todoedit")
-            {
-                // Open the box a to-do is typed in, as a click on its line on the card does.
-                Win32.PostMessageW(hwnd, WM_APP.TodoEdit, 0, 0);
-                continue;
-            }
-            if (verb == "todo")
-            {
-                // Type a to-do into that box and press Enter, as the keyboard would ("todo:Buy milk").
-                nint text = Marshal.StringToHGlobalUni(argument);
-                try
-                {
-                    var data = new COPYDATASTRUCT { dwData = 3, cbData = (argument.Length + 1) * 2, lpData = text };
-                    Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
-                }
-                finally { Marshal.FreeHGlobal(text); }
-                continue;
-            }
             if (verb is "ptype" or "pletter")
             {
                 // What the adding sheet is to look for in its search field ("ptype:sap"), or a letter of its index to go to ("pletter:Q").
@@ -133,8 +115,8 @@ internal static class Diagnostics
             }
             if (verb == "place")
             {
-                // A card back to the top right of the screen, as its menu's "放回默认位置" does ("place:clock", "place:todo", "place:calendar").
-                Win32.PostMessageW(hwnd, WM_APP.CardHome, argument == "todo" ? 1 : argument == "calendar" ? 2 : 0, 0);
+                // A card back to the top right of the screen, as its menu's "放回默认位置" does ("place:clock", "place:calendar").
+                Win32.PostMessageW(hwnd, WM_APP.CardHome, argument == "calendar" ? 1 : 0, 0);
                 continue;
             }
             if (verb is "kmove" or "kclick" or "kleave")
@@ -144,15 +126,6 @@ internal static class Diagnostics
                 if (card == 0) return Fail("the calendar is not showing.");
                 PostMouse(card, verb[1..] == "click" ? "down" : verb[1..], x, y, lParam);
                 if (verb == "kclick") PostMouse(card, "up", x, y, lParam);
-                continue;
-            }
-            if (verb is "tmove" or "tclick" or "trclick" or "tleave")
-            {
-                // The mouse actions, addressed to the card of the to-do list (which must be showing).
-                nint card = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Todo");
-                if (card == 0) return Fail("the to-do list is not showing.");
-                PostMouse(card, verb[1..] == "click" ? "down" : verb[1..], x, y, lParam);
-                if (verb == "tclick") PostMouse(card, "up", x, y, lParam);
                 continue;
             }
             if (verb == "psnap")

@@ -122,16 +122,15 @@ internal static class Program
             // runs beside a dock that is already running (it never enters the message loop).
             // "--preview <prefix> [hovered icon] [running apps to add]": the third value puts as many make-believe
             // running apps on the dock as asked for, to see it shrink and fold without opening them.
-            // Anywhere after the prefix, "drag=clock:600,300" or "drag=todo:…" carries a card on the desktop to that
-            // place (DIPs from the top left of the screen) the way the pointer would, and "hover=todo:2" puts the
-            // pointer on a line of the to-do list, "hover=calendar:120,90" at window pixels of the calendar, before the
-            // picture is taken.
+            // Anywhere after the prefix, "drag=clock:600,300" or "drag=calendar:…" carries a card on the desktop to that
+            // place (DIPs from the top left of the screen) the way the pointer would, and "hover=calendar:120,90" puts
+            // the pointer at window pixels of the calendar, before the picture is taken.
             Log.Init(AppConfig.LogPath);
             var previewConfig = AppConfig.Load();
             int value = args.Length > 2 && int.TryParse(args[2], out int parsed) ? parsed : -1;
             int extra = args.Length > 3 && int.TryParse(args[3], out int added) ? added : 0;
             var carried = new List<(string Card, float X, float Y)>();
-            (string Card, int Line, int X, int Y)? hovered = null;
+            (string Card, int X, int Y)? hovered = null;
             foreach (string arg in args.Skip(2))
             {
                 int equal = arg.IndexOf('=');
@@ -141,11 +140,10 @@ internal static class Program
                     && float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
                     && float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float y))
                     carried.Add((parts[0], x, y));
-                else if (arg.StartsWith("hover=", StringComparison.Ordinal) && parts.Length >= 2 && int.TryParse(parts[1], out int first))
+                else if (arg.StartsWith("hover=", StringComparison.Ordinal) && parts.Length == 3 && int.TryParse(parts[1], out int across))
                 {
-                    // "hover=todo:2" names a line; "hover=calendar:120,90" names window pixels (x, then y).
-                    int at = parts.Length > 2 && int.TryParse(parts[2], out int down) ? down : 0;
-                    hovered = (parts[0], first, parts.Length > 2 ? first : 0, at);
+                    // "hover=calendar:120,90" names window pixels: x, then y.
+                    if (int.TryParse(parts[2], out int down)) hovered = (parts[0], across, down);
                 }
             }
             using (var preview = new DockApp(previewConfig, showWelcome: false))

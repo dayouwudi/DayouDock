@@ -175,9 +175,8 @@ internal static class WM_APP
     public const uint DesktopFocus = 0x800E;    // our desktop is to take the focus over from the Windows taskbar
     public const uint WidgetTick = 0x800F;      // the minute of the widgets on our desktop, now (development aid)
     public const uint ZoneToggle = 0x8010;      // add a time zone to the world clock or take it out (development aid)
-    public const uint TodoEdit = 0x8011;        // open the box a to-do is typed in (development aid)
-    public const uint TodoType = 0x8012;        // type a to-do into that box and press Enter (development aid)
-    public const uint CardHome = 0x8013;        // a card back to the top right of the screen: 0 the clock, 1 the to-do list, 2 the calendar (development aid)
+    // 0x8011 and 0x8012 belonged to the to-do list, which is gone; the numbers stay unused so that the rest keep theirs.
+    public const uint CardHome = 0x8013;        // a card back to the top right of the screen: 0 the clock, 1 the calendar (development aid)
     public const uint PickerSearch = 0x8014;   // what the app sheet is to look for, as if typed in its search field (development aid)
     public const uint PickerLetter = 0x8015;   // a letter of the app sheet's index to jump to (development aid)
 }

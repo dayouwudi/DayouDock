@@ -10,6 +10,8 @@ namespace DayouDock.Widgets;
 /// The calendar: a card on our own desktop (in a column of its own to the left of the others, unless it was carried
 /// elsewhere) with a month — the month's name at the head of the card, and at its end the way back to today in the
 /// brand red, then the two arrows that turn the month. Today stands on a disc of that red, a day clicked ringed.
+/// Only the days of the month shown are printed: the card is as tall as the weeks the month takes (five or six),
+/// and nothing faint of the months around it fills the empty corners.
 /// It is of this computer's clock alone: nothing is read from anywhere.
 /// </summary>
 internal sealed class CalendarWidget : WidgetWindow
@@ -17,11 +19,13 @@ internal sealed class CalendarWidget : WidgetWindow
     private const float Width = 292, PadX = 18;
     private const float HeaderH = 44, WeekdayH = 24, GridRowH = 32, PadBottom = 10;
     private const float GridLeft = PadX, ColW = (Width - 2 * PadX) / 7, GridTop = HeaderH + WeekdayH;
-    private const int GridDays = 42;
+    /// <summary>The weeks the month shown takes — five or six, by where its first day falls; the card is only as tall as them.</summary>
+    private int Weeks => ((FirstOfMonth(_month.AddMonths(1)) - GridStart()).Days + 6) / 7;
+    private int GridDays => Weeks * 7;
     // What is under the pointer, as HitTest tells it.
     private const int Nothing = -1, Today = 0, Back = 1, Forward = 2, Day = 100;
     // The head of the card, in DIPs: the month's name at the left, then the way back to today, then the two arrows.
-    // The month's name is 14 DIP and measured 137 wide; the today button starts clear of it and ends clear of the arrows.
+    // The month's name is 15 DIP and measured 140 wide; the today button starts clear of it and ends clear of the arrows.
     private const float TodayLeft = Width - PadX - 106, TodayRight = Width - PadX - 52;
 
     private DateTime _today, _month, _selected;   // the day that is today; the month shown; the day chosen (today, unless clicked)
@@ -39,7 +43,7 @@ internal sealed class CalendarWidget : WidgetWindow
 
     protected override string Name => "calendar";
 
-    /// <summary>The card: the title line, the days of the week, six weeks of days.</summary>
+    /// <summary>The card: the title line, the days of the week, as many weeks as the month takes.</summary>
     protected override SizeF? Measure() => new(Width, GridTop + GridDays / 7 * GridRowH + PadBottom);
 
     // ---------------------------------------------------------------- what the clock of the day tells it
@@ -82,7 +86,9 @@ internal sealed class CalendarWidget : WidgetWindow
 
     private static DateTime FirstOfMonth(DateTime day) => new(day.Year, day.Month, 1);
 
-    /// <summary>What is under the pointer (window pixels): a button, a day of the grid — or nothing.</summary>
+    private bool OfTheMonth(DateTime date) => date.Year == _month.Year && date.Month == _month.Month;
+
+    /// <summary>What is under the pointer (window pixels): a button, a day of the month — or nothing (the days of the months around it are not there).</summary>
     private int HitTest(Point p)
     {
         float s = Scale;
@@ -97,7 +103,8 @@ internal sealed class CalendarWidget : WidgetWindow
         }
         if (y < GridTop || y >= GridTop + GridDays / 7 * GridRowH) return Nothing;
         int column = (int)((x - GridLeft) / ColW), row = (int)((y - GridTop) / GridRowH);
-        return column >= 0 && column < 7 && row >= 0 && row < GridDays / 7 && x >= GridLeft && x < GridLeft + 7 * ColW ? Day + row * 7 + column : Nothing;
+        if (column < 0 || column >= 7 || row < 0 || row >= GridDays / 7 || x < GridLeft || x >= GridLeft + 7 * ColW) return Nothing;
+        return OfTheMonth(GridStart().AddDays(row * 7 + column)) ? Day + row * 7 + column : Nothing;
     }
 
     /// <summary>Where nothing answers to a click, the card can be carried from.</summary>
@@ -132,16 +139,17 @@ internal sealed class CalendarWidget : WidgetWindow
         _month = _month.AddMonths(months);
         Log.Info($"calendar: turned to {_month:yyyy-MM}");
         _hover = Nothing;
-        Repaint();
+        Relayout();   // the month may take another number of weeks: the card's height follows
     }
 
     /// <summary>The day clicked (or today again): it is the one ringed from now on, and the month shown is its, when it was not.</summary>
     private string Choose(DateTime day)
     {
+        bool otherMonth = FirstOfMonth(day) != _month;
         _selected = day;
         _month = FirstOfMonth(day);
         _hover = Nothing;
-        Repaint();
+        if (otherMonth) Relayout(); else Repaint();
         return $"calendar: {day:yyyy-MM-dd} chosen";
     }
 
@@ -161,6 +169,9 @@ internal sealed class CalendarWidget : WidgetWindow
         float s = Scale;
         bool dark = Dock.DarkTheme;
         Color Ink(int alpha) => dark ? Color.FromArgb(alpha, 255, 255, 255) : Color.FromArgb(alpha, 0, 0, 0);
+        // Ink on the light card is quiet: the main words at 215, the second words at 150 — the glass is pale and shows
+        // the wallpaper, and a full black would sit on it like a stamp.
+        int A(int darkA, int lightA) => dark ? darkA : lightA;
 
         var card = new RectangleF(Card.X, Card.Y, Card.Width, Card.Height);
         float right = card.Right - PadX * s;
@@ -168,7 +179,7 @@ internal sealed class CalendarWidget : WidgetWindow
         // The title line: the month's name at the left; at the end, the way back to today, then the two arrows.
         float lineH = HeaderH * s, middle = card.Top + lineH / 2;
         string title = $"{_month.Year}年{_month.Month}月";
-        using (var ink = new SolidBrush(Ink(dark ? 242 : 225)))
+        using (var ink = new SolidBrush(Ink(A(242, 215))))
             g.Line(title, _title!, ink, card.Left + PadX * s, card.Top, lineH);
         // The one action of this head, and the only colour that speaks here: back to today, in the brand red.
         {
@@ -191,24 +202,26 @@ internal sealed class CalendarWidget : WidgetWindow
                 g.FillEllipse(light, x - 11 * s, middle - 11 * s, 22 * s, 22 * s);
             }
             int way = which == Forward ? 1 : -1;
-            using var pen = new Pen(Ink(dark ? 215 : 150), 1.6f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            using var pen = new Pen(Ink(A(215, 150)), 1.6f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
             g.DrawLines(pen, new[] { new PointF(x - way * 2.5f * s, middle - 4.5f * s), new PointF(x + way * 3f * s, middle), new PointF(x - way * 2.5f * s, middle + 4.5f * s) });
         }
 
         // The days of the week, Monday first, in the quiet grey of second words.
         for (int i = 0; i < 7; i++)
         {
-            using var ink = new SolidBrush(Ink(dark ? 175 : 160));
+            using var ink = new SolidBrush(Ink(A(175, 150)));
             Centred(g, "一二三四五六日"[i].ToString(), _weekday!, ink, card.Left + (GridLeft + (i + 0.5f) * ColW) * s, card.Top + HeaderH * s, WeekdayH * s);
         }
 
-        // The month: six weeks, the days of the months around it fainter, today on a disc, the chosen day ringed.
+        // The month: as many weeks as it takes, only its own days, today on a red disc, the chosen day ringed in the same red.
         DateTime first = GridStart();
+        Color accent = Dock.Accent;
         for (int i = 0; i < GridDays; i++)
         {
             DateTime date = first.AddDays(i);
-            float top = card.Top + (GridTop + i / 7 * GridRowH) * s, cx = card.Left + (GridLeft + (i % 7 + 0.5f) * ColW) * s, cy = top + 16 * s;
-            bool ofTheMonth = date.Year == _month.Year && date.Month == _month.Month, isToday = date == _today, chosen = date == _selected;
+            if (!OfTheMonth(date)) continue;
+            float top = card.Top + (GridTop + i / 7 * GridRowH) * s, cx = card.Left + (GridLeft + (i % 7 + 0.5f) * ColW) * s, cy = top + GridRowH / 2 * s;
+            bool isToday = date == _today, chosen = date == _selected;
             if (_hover == Day + i && !isToday && !chosen)
             {
                 using var light = new SolidBrush(dark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(96, 255, 255, 255));
@@ -217,17 +230,16 @@ internal sealed class CalendarWidget : WidgetWindow
             }
             if (isToday)
             {
-                using var disc = new SolidBrush(Dock.Accent);
+                using var disc = new SolidBrush(accent);
                 g.FillEllipse(disc, cx - 13 * s, cy - 13 * s, 26 * s, 26 * s);
             }
             else if (chosen)
             {
-                // The chosen day: ringed in the same red as today's disc, so the two say one thing — this day matters.
-                using var ring = new Pen(Dock.Accent, 1.5f * s);
+                using var ring = new Pen(accent, 1.5f * s);
                 g.DrawEllipse(ring, cx - 12.5f * s, cy - 12.5f * s, 25 * s, 25 * s);
             }
-            using (var ink = new SolidBrush(isToday ? Color.White : Ink(ofTheMonth ? (dark ? 240 : 215) : (dark ? 150 : 140))))
-                Centred(g, date.Day.ToString(CultureInfo.InvariantCulture), _day!, ink, cx, cy - 9 * s, 18 * s);
+            using var ink = new SolidBrush(isToday ? Color.White : Ink(A(240, 215)));
+            Centred(g, date.Day.ToString(CultureInfo.InvariantCulture), _day!, ink, cx, cy - 9 * s, 18 * s);
         }
 
         _described = $"{_month:yyyy-MM} shown, {_selected:yyyy-MM-dd} chosen";
@@ -247,10 +259,10 @@ internal sealed class CalendarWidget : WidgetWindow
         if (_title is not null && _fontDpi == Dock.Dpi) return;
         DropFonts();
         _fontDpi = Dock.Dpi;
-        _title = Dock.CreateFont("年月", 14f);
-        _day = Dock.CreateFont("0", 12.5f);
-        _weekday = Dock.CreateFont("一", 11f);
-        _small = Dock.CreateFont("今天", 11.5f);
+        _title = Dock.CreateCardFont("年月", 15f);
+        _day = Dock.CreateCardFont("0", 13.5f);
+        _weekday = Dock.CreateCardFont("一", 10.5f);
+        _small = Dock.CreateCardFont("今天", 11f);
     }
 
     private void DropFonts()

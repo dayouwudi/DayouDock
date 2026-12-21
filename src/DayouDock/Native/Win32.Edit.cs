@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace DayouDock.Native;
 
-/// <summary>What the to-do list's input box and the search field of the app sheet need beyond the rest of the handful (see Widgets.TodoEdit, Dock.SearchBox).</summary>
+/// <summary>What the search field of the app sheet needs beyond the rest of the handful (see Dock.SearchBox).</summary>
 internal static partial class Win32
 {
     public const int WS_CHILD = 0x40000000, WS_CLIPCHILDREN = 0x02000000;

@@ -69,7 +69,7 @@ $cell = $gridStart.AddDays(20)
 $base = '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":48,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":true,"Pinned":[{"Target":"C:\\WINDOWS\\explorer.exe","Name":"Explorer"}]'
 
 try {
-    "1. the calendar $(Describe-Card 'calendar'); the clock $(Describe-Card 'clock'); the to-do list $(Describe-Card 'todo')   (expected, with the 125 % of this screen: the calendar at 1140,25 365x338, the others at 1530,25 and 1530,285)"
+    "1. the calendar $(Describe-Card 'calendar'); the clock $(Describe-Card 'clock')   (expected, with the 125 % of this screen: the calendar at 1140,25 365x338, the clock at 1530,25)"
     [void](Invoke-Dock @('--snapshot', "$out\e1"))
 
     $order = @(& $Exe --poke zorder 2>$null | Where-Object { $_ -match '^[0-9A-F]{8}\s' })
@@ -80,7 +80,7 @@ try {
     }
     $between = @()
     # (Only with something in between is there a range to take: 30..29, of two next to each other, would not be empty.)
-    if ($calendarAt -ge 0 -and $deskAt -gt $calendarAt + 1) { $between = @($order[($calendarAt + 1)..($deskAt - 1)] | Where-Object { $_ -notmatch '"DayouDock\.(clock|todo)"' }) }
+    if ($calendarAt -ge 0 -and $deskAt -gt $calendarAt + 1) { $between = @($order[($calendarAt + 1)..($deskAt - 1)] | Where-Object { $_ -notmatch '"DayouDock\.clock"' }) }
     "2. the calendar is #$calendarAt in the order of windows, our desktop #$deskAt (the other cards may lie between); other windows between: $($between.Count)   (expected: nothing between)"
 
     Assert-UserStillAway "step 3"

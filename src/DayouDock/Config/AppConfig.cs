@@ -48,22 +48,13 @@ public sealed class WorldClockSettings
 }
 
 /// <summary>
-/// Where a card on our own desktop (the world clock, the to-do list) was put by hand: its top left in DIPs (1/96 of
+/// Where a card on our own desktop (the world clock, the calendar) was put by hand: its top left in DIPs (1/96 of
 /// an inch, as Windows counts them) from the top left of the screen.
 /// </summary>
 public sealed class CardPlace
 {
     public double Left { get; set; }
     public double Top { get; set; }
-}
-
-public sealed class TodoSettings
-{
-    /// <summary>A card at the top right of our own desktop with the to-do list (its items are kept in todos.json).</summary>
-    public bool Enabled { get; set; } = true;
-
-    /// <summary>Where the card was put by hand (see <see cref="CardPlace"/>).</summary>
-    public CardPlace? Place { get; set; }
 }
 
 public sealed class CalendarSettings
@@ -73,23 +64,6 @@ public sealed class CalendarSettings
 
     /// <summary>Where the card was put by hand (see <see cref="CardPlace"/>).</summary>
     public CardPlace? Place { get; set; }
-}
-
-/// <summary>One thing to do. Files written before a field existed may lack it: the defaults hold then.</summary>
-public sealed class TodoItem
-{
-    public Guid Id { get; set; } = Guid.NewGuid();
-    public string Text { get; set; } = "";
-    public bool Done { get; set; }
-    public DateTimeOffset Created { get; set; } = DateTimeOffset.Now;
-    /// <summary>When it was done. Done items are cleared the next day.</summary>
-    public DateTimeOffset? DoneAt { get; set; }
-}
-
-public sealed class TodoFile
-{
-    public int Version { get; set; } = 1;
-    public List<TodoItem> Items { get; set; } = new();
 }
 
 public sealed class PinnedItem
@@ -119,7 +93,6 @@ public sealed partial class AppConfig
     public List<PinnedItem> Pinned { get; set; } = new();
     public DesktopSettings Desktop { get; set; } = new();
     public WorldClockSettings WorldClock { get; set; } = new();
-    public TodoSettings Todo { get; set; } = new();
     public CalendarSettings Calendar { get; set; } = new();
     /// <summary>The Windows taskbar hides until the pointer touches the bottom edge of the screen, leaving the screen to the dock.</summary>
     public bool HideTaskbar { get; set; } = true;
@@ -138,16 +111,16 @@ public sealed partial class AppConfig
     /// <summary>The log goes next to the configuration a test uses, so that a test may clear it without clearing the user's.</summary>
     public static string LogPath => TestFile("log.txt") ?? Path.Combine(DataDirectory, "log.txt");
 
-    /// <summary>The to-do list, kept in a file of its own: next to the configuration a test uses, never the user's.</summary>
-    public static string TodosPath => TestFile("todos.json") ?? Path.Combine(DataDirectory, "todos.json");
-
     private static string? TestFile(string name) =>
         Environment.GetEnvironmentVariable("GLASSDOCK_TEST_CONFIG_DIR") is { Length: > 0 } directory ? Path.Combine(Path.GetFullPath(directory), name) : null;
 
-    /// <summary>Source-generated (de)serialization: no reflection, so trimming the executable stays safe.</summary>
+    /// <summary>
+    /// Source-generated (de)serialization: no reflection, so trimming the executable stays safe. A line in an old
+    /// file that nothing here knows any more (the to-do list had one, "Todo") is passed over when reading, and gone
+    /// from the file at the next save.
+    /// </summary>
     [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
     [JsonSerializable(typeof(AppConfig))]
-    [JsonSerializable(typeof(TodoFile))]
     internal sealed partial class AppJsonContext : JsonSerializerContext;
 
     /// <summary>

@@ -115,7 +115,7 @@ try {
     $between = @(); $showing = @()
     if ($clockAt -ge 0 -and $deskAt -gt $clockAt) {
         # The to-do list's card lies on the desktop too: it may be between. Anything else that shows must not be.
-        $between = @($order[($clockAt + 1)..($deskAt - 1)] | Where-Object { $_ -notmatch '"DayouDock.(clock|todo|calendar)"' })
+        $between = @($order[($clockAt + 1)..($deskAt - 1)] | Where-Object { $_ -notmatch '"DayouDock.(clock|calendar)"' })
         foreach ($line in $between) {
             $h = [IntPtr][Convert]::ToInt64($line.Substring(0, 8), 16)
             if (-not [ClockTestNative]::IsIconic($h)) { $showing += $line }

@@ -20,13 +20,13 @@ internal abstract class WidgetWindow : IDisposable
 {
     private const uint WM_POWERBROADCAST = 0x0218, PBT_APMRESUMEAUTOMATIC = 0x0012, WM_SETCURSOR = 0x0020;
     private const nint MinuteTimer = 1;
-    private const int DragThreshold = 5;          // pixels the pointer must travel for a press to become a drag
+    private const int DragThreshold = 5;          // DIPs the pointer must travel for a press to become a drag
     private const long GlassIntervalMs = 40;      // while carried: the glass follows the wallpaper behind no oftener
 
     internal const float EdgeGap = 20;            // DIPs from the edge of the screen to the card, and between cards
     private const float Margin = 28;              // DIPs around the card inside its window: room for its shadow
 
-    /// <summary>Its name in window titles, pictures and the log: "clock", "todo". Capitalised, it is the window's title.</summary>
+    /// <summary>Its name in window titles, pictures and the log: "clock", "calendar". Capitalised, it is the window's title.</summary>
     protected abstract string Name { get; }
 
     protected readonly DockApp Dock;
@@ -131,7 +131,7 @@ internal abstract class WidgetWindow : IDisposable
     public float WidthDips => Measure()?.Width ?? 0;
 
     /// <summary>Corner radius of the card, in DIPs.</summary>
-    protected virtual float Radius => 18f;
+    protected virtual float Radius => 22f;
 
     /// <summary>Draws what the card shows, over its glass.</summary>
     protected abstract void Draw(Graphics g);
@@ -256,7 +256,7 @@ internal abstract class WidgetWindow : IDisposable
     /// </summary>
     protected virtual bool MoveCursor(Point p) => _card.Contains(p) && p.Y - _card.Y < Px(Dock.Dpi, HeaderHeight);
 
-    private static bool Far(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) >= DragThreshold;
+    private bool Far(Point a, Point b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) >= DragThreshold * Window.DpiScale;
 
     /// <summary>Where the pointer is now, in window pixels.</summary>
     private Point Pointer()
