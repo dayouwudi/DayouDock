@@ -103,6 +103,18 @@ internal static partial class Win32
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool IsIconic(nint hWnd);
 
+    /// <summary>WINDOWPLACEMENT: where a window goes when it is not minimized or maximized, even while it is minimized.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WINDOWPLACEMENT
+    {
+        public int Length, Flags, ShowCmd;
+        public POINT MinPosition, MaxPosition;
+        public RECT NormalPosition;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool GetWindowPlacement(nint hWnd, ref WINDOWPLACEMENT placement);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern int GetWindowTextW(nint hWnd, StringBuilder text, int max);
 
@@ -117,6 +129,9 @@ internal static partial class Win32
 
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool BringWindowToTop(nint hWnd);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern nint GetAncestor(nint hWnd, int flags);

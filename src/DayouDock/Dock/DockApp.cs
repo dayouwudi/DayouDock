@@ -34,6 +34,8 @@ internal enum Cmd : uint
     ClockZoneBase = 1000,
     /// <summary>From here on: the n-th pinned app in the "same app as…" submenu of a running app that is not pinned.</summary>
     ItemTieBase = 2000,
+    /// <summary>From here on: the n-th window of the app in the "switch to window…" submenu of an app with several windows (see <see cref="_windowMenu"/>).</summary>
+    ItemWindowBase = 3000,
 }
 
 /// <summary>
@@ -119,6 +121,7 @@ internal sealed class DockApp : IDisposable
     private readonly DesktopWidgets _widgets;
     private readonly List<string> _zoneMenu = new();   // the time zones the menu that is up lists, in its order
     private readonly List<DockItem> _tieMenu = new();   // the pinned apps the "same app as…" submenu that is up lists, in its order
+    private readonly List<AppWindow> _windowMenu = new();   // the windows the "switch to window…" submenu that is up lists, newest first
     private nint _answerFrom;                           // the window in front when a pinned icon without windows was clicked (see TieWhatAnswered)
     private DockItem? _answerItem;                      // that icon, until the look a moment later
     private Rectangle _workArea, _monitorArea;
@@ -1347,25 +1350,96 @@ internal sealed class DockApp : IDisposable
         if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
         if (!item.HasWindows) { Launch(item); return; }
         if (NewestWindow(item) is not { } target) return;
-        bool isForeground = !target.Minimized && Win32.GetForegroundWindow() == target.Hwnd;
-        if (!isForeground)
-        {
-            if (target.Minimized) Win32.ShowWindow(target.Hwnd, Win32.SW_RESTORE);
-            if (!Win32.SetForegroundWindow(target.Hwnd))
-            {
-                Win32.ShowWindow(target.Hwnd, Win32.SW_SHOW);
-                Win32.SetForegroundWindow(target.Hwnd);
-            }
-        }
+        BringToFront(target);
         StartBounce(item, 1);
     }
 
-    /// <summary>The window of the app that was in front last: the one a click switches to.</summary>
-    private static AppWindow? NewestWindow(DockItem item)
+    /// <summary>
+    /// Shows the window and hands it the focus. A click on the dock gives this process the last input, so Windows
+    /// usually allows the switch at once. When it does not, the window is restored all the same but stays behind the
+    /// one in front, which is what the user sees as "nothing happened"; in that case the two threads share their
+    /// input state for a moment and the switch is made through that, the way the own desktop takes the free focus.
+    /// The window keeps its place in the Z order otherwise. What happened is written to the log, because the outcome
+    /// depends on the other app and is otherwise invisible.
+    /// </summary>
+    private static void BringToFront(AppWindow target)
     {
-        AppWindow? newest = null;
-        foreach (AppWindow window in item.Windows) if (newest is null || window.LastActive > newest.LastActive) newest = window;
-        return newest;
+        nint hwnd = target.Hwnd;
+        if (!target.Minimized && Win32.GetForegroundWindow() == hwnd) return;
+        bool restored = false;
+        if (target.Minimized)
+        {
+            Win32.ShowWindow(hwnd, Win32.SW_RESTORE);
+            restored = !Win32.IsIconic(hwnd);
+        }
+        bool granted = Win32.SetForegroundWindow(hwnd);
+        bool inFront = Win32.GetForegroundWindow() == hwnd;
+        bool attached = false;
+        if (!inFront)
+        {
+            uint ours = Win32.GetCurrentThreadId();
+            uint theirs = Win32.GetWindowThreadProcessId(hwnd, out _);
+            attached = theirs != 0 && theirs != ours && Win32.AttachThreadInput(ours, theirs, true);
+            try
+            {
+                if (!Win32.IsWindowVisible(hwnd)) Win32.ShowWindow(hwnd, Win32.SW_SHOW);
+                Win32.BringWindowToTop(hwnd);
+                granted |= Win32.SetForegroundWindow(hwnd);
+                inFront = Win32.GetForegroundWindow() == hwnd;
+                if (!inFront)
+                {
+                    Win32.SetActiveWindow(hwnd);   // the other way round, through the shared input state
+                    inFront = Win32.GetForegroundWindow() == hwnd;
+                }
+            }
+            finally { if (attached) Win32.AttachThreadInput(ours, theirs, false); }
+        }
+        Log.Info($"switch to window {hwnd} of '{target.Key}' (\"{target.Title}\"): was minimized {target.Minimized}, restored {restored}, request granted {granted}, in front {inFront}, input shared {attached}");
+    }
+
+    /// <summary>
+    /// The window of the app that was in front last: the one a click switches to. Among windows of about the same
+    /// size that is the whole story. An app with a small side window (Teams keeps a tiny "meeting compact view"
+    /// around long after the meeting) would otherwise trap the click: once that window has been in front it stays
+    /// the newest, and every click brings the little window up instead of the app. So windows far smaller than the
+    /// app's biggest one wait behind the big ones; among the big ones the one in front last wins, and when none has
+    /// been (after a restart of the dock) the biggest does.
+    /// </summary>
+    private static AppWindow? NewestWindow(DockItem item) => WindowsNewestFirst(item).FirstOrDefault();
+
+    /// <summary>The window's size for when it is neither minimized nor maximized; 0 when Windows has no placement for it.</summary>
+    private static long RestoredArea(nint hwnd)
+    {
+        var placement = new Win32.WINDOWPLACEMENT { Length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
+        if (!Win32.GetWindowPlacement(hwnd, ref placement)) return 0;
+        RECT bounds = placement.NormalPosition;
+        return (long)Math.Max(0, bounds.Width) * Math.Max(0, bounds.Height);
+    }
+
+    /// <summary>The app's windows as a click and the menu see them: the big ones before the small side windows, then the one in front last, then the biggest.</summary>
+    private static List<AppWindow> WindowsNewestFirst(DockItem item)
+    {
+        var windows = new List<AppWindow>(item.Windows);
+        long largest = 0;
+        foreach (AppWindow window in windows) largest = Math.Max(largest, RestoredArea(window.Hwnd));
+        long side = largest / 4;   // below a quarter of the app's biggest window, a window is a side window
+        int Side(AppWindow window) => RestoredArea(window.Hwnd) >= side ? 0 : 1;
+        windows.Sort((a, b) =>
+        {
+            int order = Side(a).CompareTo(Side(b));
+            if (order != 0) return order;
+            order = b.LastActive.CompareTo(a.LastActive);
+            return order != 0 ? order : RestoredArea(b.Hwnd).CompareTo(RestoredArea(a.Hwnd));
+        });
+        return windows;
+    }
+
+    /// <summary>A window title for a menu line: the first part before a long tail, so that the menu stays on the screen.</summary>
+    private static string MenuTitle(string title)
+    {
+        const int most = 64;
+        string line = title.Replace('\t', ' ').Trim();
+        return line.Length <= most ? line : line[..(most - 1)] + "…";
     }
 
     /// <summary>Starts the app, with the dock's bounce. The "more apps" icon has nothing to start: it opens its sheet.</summary>
@@ -2231,6 +2305,20 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.ItemOpen, item.HasWindows ? "切换到" : "打开");
         menu.Item(Cmd.ItemNew, "打开新窗口");
         if (item.HasWindows) menu.Item(Cmd.ItemCloseWindow, "关闭窗口");
+        // Several windows, none in front: a click goes to the newest one; the others are one right-click away.
+        if (item.Windows.Count > 1)
+        {
+            _windowMenu.Clear();
+            menu.Submenu("切换到窗口…", sub =>
+            {
+                foreach (AppWindow window in WindowsNewestFirst(item))
+                {
+                    string title = window.Title.Trim().Length > 0 ? window.Title : "没有标题的窗口";
+                    sub.Item((Cmd)((int)Cmd.ItemWindowBase + _windowMenu.Count), MenuTitle(title));
+                    _windowMenu.Add(window);
+                }
+            });
+        }
         menu.Separator();
         if (item.Pinned is not null)
         {
@@ -2370,6 +2458,10 @@ internal sealed class DockApp : IDisposable
                 break;
             case Cmd tie when (int)tie >= (int)Cmd.ItemTieBase && (int)tie - (int)Cmd.ItemTieBase < _tieMenu.Count && item is not null:
                 TieByHand(item, _tieMenu[(int)tie - (int)Cmd.ItemTieBase]);
+                break;
+            case Cmd pick when (int)pick >= (int)Cmd.ItemWindowBase && (int)pick - (int)Cmd.ItemWindowBase < _windowMenu.Count && item is not null:
+                BringToFront(_windowMenu[(int)pick - (int)Cmd.ItemWindowBase]);
+                StartBounce(item, 1);
                 break;
             case Cmd.MoreOpen when item == _moreEntry: ShowPicker(SheetMode.More); break;
             case Cmd.OverflowOpen when item == _overflowEntry: ShowPicker(SheetMode.Running); break;
