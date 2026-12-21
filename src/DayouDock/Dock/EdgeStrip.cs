@@ -9,10 +9,11 @@ namespace DayouDock.Dock;
 
 /// <summary>
 /// The strip along the screen's edge that calls the dock in while it is hidden (a window covers it, or the mode is edge
-/// hiding). It is as long as the middle half of the dock and centred under it, a few pixels thick, and it hugs the
-/// edge of the screen itself: along the bottom it lies over the sliver a hidden taskbar leaves there, so a pointer
-/// touching the bottom edge in the middle reaches the dock and not the taskbar — the taskbar keeps the ends of the
-/// edge. Nothing is to be seen of it: a layered window whose picture is at an opacity of 1/255, which the eye cannot
+/// hiding). It is as long as the dock and lies right under it, a few pixels thick, and it hugs the edge of the
+/// screen itself: along the bottom it lies over the sliver a hidden taskbar leaves there, so a pointer touching
+/// the bottom edge anywhere under the dock reaches the dock and not the taskbar — the taskbar keeps the edge
+/// beyond the dock's two ends (the user asked for exactly this on 2026-12-21: under the dock only the dock, the
+/// rest of the edge for the taskbar). Nothing is to be seen of it: a layered window whose picture is at an opacity of 1/255, which the eye cannot
 /// make out but the pointer can touch (a pixel with no opacity at all would let the pointer through to what lies
 /// below). A pointer that comes into the strip and is still there DwellMs later brings the dock out; one passing
 /// along the edge is gone before then. While the dock is out for the pointer the strip stays, so the pointer may rest
@@ -46,8 +47,9 @@ internal sealed unsafe class EdgeStrip : IDisposable
     }
 
     /// <summary>
-    /// Puts the strip along the edge, under the middle of the plate (all in screen pixels), and draws it when it is new or
-    /// moved. With a taskbar that hides itself the strip lies at the edge of the screen itself, over the sliver the taskbar
+    /// Puts the strip along the edge, right under the plate (all in screen pixels), and draws it when it is new or
+    /// moved. The strip is as long as the plate; a dock shorter than LeastLength still gets that much of the edge, centred.
+    /// With a taskbar that hides itself the strip lies at the edge of the screen itself, over the sliver the taskbar
     /// leaves; with a taskbar that stays in sight there is no reaching the screen's edge there, and the strip lies along
     /// the top of the taskbar (the bottom of the work area), as close to the edge as the pointer can get.
     /// </summary>
@@ -57,7 +59,7 @@ internal sealed unsafe class EdgeStrip : IDisposable
         if (!_placed) _window.SetBounds(screen.Left, screen.Bottom - 16, 8, 8);
         float dpi = _window.DpiScale;
         int thickness = Math.Max((int)MathF.Round(Thickness * dpi), 4);
-        int length = (int)MathF.Round(Math.Max(LeastLength * dpi, (edge == DockEdge.Bottom ? plate.Width : plate.Height) / 2f));
+        int length = (int)MathF.Round(Math.Max(LeastLength * dpi, edge == DockEdge.Bottom ? plate.Width : plate.Height));
         Rectangle bounds = edge switch
         {
             DockEdge.Bottom => new Rectangle(plate.Left + (plate.Width - length) / 2, (taskbarHides ? screen.Bottom : workArea.Bottom) - thickness, length, thickness),
