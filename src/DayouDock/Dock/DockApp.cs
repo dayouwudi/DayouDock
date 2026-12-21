@@ -53,7 +53,7 @@ internal sealed class DockApp : IDisposable
     private const int LaunchTimeoutMs = 2200;
     private const int AnswerWaitMs = 4000;                  // after a click on a pinned icon: how long a window may take to come forward and still be taken as the answer
     private const int PeekHoldMs = 320;
-    private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start, a click on the dee button): time enough to reach it
+    private const int ShowHoldMs = 2500;                     // "show the dock" (tray, second start, a pointer resting on the edge strip): time enough to reach it
     private const int QuietMs = 10000;                       // no change among the windows for this long: the activity is over
     private const int RefitDelayMs = 3000;                   // the fitted icon size has stayed the same this long: the pictures are made again for it
     private const long TrimGrowthBytes = 4L << 20;           // committed memory grown by this much since the last trim: trim again
@@ -113,7 +113,7 @@ internal sealed class DockApp : IDisposable
     private Font? _fontCjk;
     private bool _hasVariableFont;
     private TrayIcon? _tray;
-    private DeeButton? _dee;         // the round dee in the corner of the screen while the dock is in
+    private EdgeStrip? _edge;        // the strip along the screen's edge that calls the dock in while it is in or out for the pointer
     private AppPicker? _picker;
     private readonly OwnDesktop _desktop;
     private readonly DesktopWidgets _widgets;
@@ -568,7 +568,7 @@ internal sealed class DockApp : IDisposable
         _g = new Geometry { Window = window, Plate = plate, Baseline = baseline, MainStart = mainStart, PlateLength = plateLength };
         _window.SetBounds(window.X, window.Y, window.Width, window.Height);
         AssignRestCenters();
-        UpdateDeeButton();
+        UpdateEdgeStrip();
         if (changed) RebuildGlass();   // the plate moved: re-bake it (the cached wallpaper is reused)
     }
 
@@ -662,36 +662,50 @@ internal sealed class DockApp : IDisposable
     }
 
     /// <summary>
-    /// The dee button goes to the bottom right corner of the work area, above the strip the taskbar slides into. It is
-    /// armed only while the dock is in: a window covers it, or the mode is edge hiding. Then the corner feels the
-    /// pointer, the dee shows while the pointer is in it, and a click brings the dock out. With the dock always shown
-    /// there is nothing to call in, and the corner stays clear.
+    /// Keeps the edge strip in step with the dock. The strip is there whenever the dock is in (a window covers it, or the
+    /// mode is edge hiding) and while it is out for the pointer: then the pointer may rest on the edge under the dock
+    /// without bringing the taskbar out, and the dock does not go back under it. With the dock out on its own (no window
+    /// over it) there is nothing to call in, and the edge stays clear.
     /// </summary>
-    private void UpdateDeeButton()
+    private void UpdateEdgeStrip()
     {
-        if (_dee is null)
+        if (_edge is null)
         {
-            _dee = new DeeButton();
-            _dee.Clicked += OnDeeClicked;
+            _edge = new EdgeStrip();
+            _edge.Summoned += OnEdgeSummoned;
+            _edge.Left += OnEdgeLeft;
         }
-        _dee.Place(_workArea, _monitorArea);
-        bool wanted = _config.ShowMode != ShowMode.Always && _slideTarget > 0.5f;
-        if (wanted) _dee.Arm(); else _dee.Disarm();
+        var plate = Rectangle.Round(_g.Plate);
+        plate.Offset(_g.Window.Location);
+        _edge.Place(plate, _workArea, _monitorArea, _config.Edge, Taskbar.AutoHides());
+        bool wanted = _config.ShowMode != ShowMode.Always && (_slideTarget > 0.5f || _peeking);
+        if (wanted) _edge.Arm(); else _edge.Disarm();
     }
 
-    /// <summary>A click in the corner brings the dock out, and keeps it out long enough to be reached.</summary>
-    private void OnDeeClicked()
+    /// <summary>The pointer has rested on the edge strip: the dock comes out, and keeps out long enough to be reached.</summary>
+    private void OnEdgeSummoned()
     {
-        if (!_peeking) Log.Info("dee button: the dock comes out");
+        if (!_peeking) Log.Info("edge strip: the dock comes out");
         _peeking = true;
         UpdateVisibility();
         ArmPeekTimer(ShowHoldMs);
     }
 
+    /// <summary>The pointer left the strip: if it is not in the dock either, the dock goes back after the usual grace.</summary>
+    private void OnEdgeLeft()
+    {
+        if (!_mouseInside) ArmPeekTimer();
+    }
+
+    /// <summary>Whether the pointer rests on the strip (which is only there while the dock is in or out for the pointer).</summary>
+    private bool PointerOnTheEdge() => _edge is not null && _edge.UnderPointer();
+
     // ---------------------------------------------------------------- running apps & visibility
 
     private void ScheduleRescan(bool structural)
     {
+        // While a launch is still unanswered, every window event is a chance that the app has just come forward (see TieWhatAnswered).
+        if (_answerItem is not null) TieWhatAnswered(final: false);
         // Window positions only matter to smart hiding; "always visible" can ignore drags entirely.
         if (!structural && _config.ShowMode == ShowMode.Always) return;
         if (_rescanScheduled) return;
@@ -909,7 +923,7 @@ internal sealed class DockApp : IDisposable
             Render();
             _window.Show();
         }
-        UpdateDeeButton();
+        UpdateEdgeStrip();
         _pump.RequestFrame();
     }
 
@@ -1076,8 +1090,8 @@ internal sealed class DockApp : IDisposable
         else if (id == (int)TimerId.Peek)
         {
             Win32.KillTimer(hwnd, id);
-            // The pointer has not come into the dock: it goes back in.
-            if (!_mouseInside) { _peeking = false; UpdateVisibility(); }
+            // The pointer has not come into the dock: it goes back in — unless it rests on the edge strip, which keeps it out (the strip says so when the pointer leaves it).
+            if (!_mouseInside && !PointerOnTheEdge()) { _peeking = false; UpdateVisibility(); }
         }
         else if (id == (int)TimerId.Trim)
         {
@@ -2291,9 +2305,9 @@ internal sealed class DockApp : IDisposable
         });
         menu.Submenu("显示方式", sub =>
         {
-            sub.Item(Cmd.ModeSmart, "智能隐藏（被窗口挡住时让开，碰角落的 d 弹出）", _config.ShowMode == ShowMode.SmartHide);
+            sub.Item(Cmd.ModeSmart, "智能隐藏（被窗口挡住时让开，鼠标贴到底边弹出）", _config.ShowMode == ShowMode.SmartHide);
             sub.Item(Cmd.ModeAlways, "始终显示", _config.ShowMode == ShowMode.Always);
-            sub.Item(Cmd.ModeAuto, "贴边隐藏（收进角落的 d，碰它弹出）", _config.ShowMode == ShowMode.AutoHide);
+            sub.Item(Cmd.ModeAuto, "贴边隐藏（收到底边，鼠标贴边弹出）", _config.ShowMode == ShowMode.AutoHide);
         });
         menu.Submenu("图标大小", sub =>
         {
@@ -2461,7 +2475,7 @@ internal sealed class DockApp : IDisposable
         _running.Dispose();
         _pump.Dispose();
         _picker?.Dispose();
-        _dee?.Dispose();
+        _edge?.Dispose();
         _widgets.Dispose();
         _desktop.Dispose();   // the Windows desktop is showing again from here on
         _window.Dispose();

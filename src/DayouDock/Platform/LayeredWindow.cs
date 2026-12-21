@@ -41,7 +41,7 @@ internal sealed unsafe class LayeredWindow : IDisposable
     public byte* Bits => _bits;
     public float DpiScale => Handle == 0 ? 1f : Win32.GetDpiForWindow(Handle) / 96f;
 
-    /// <summary>Window caption. Not shown anywhere; it lets tools tell the dock window from its dee button, the cards and the panels.</summary>
+    /// <summary>Window caption. Not shown anywhere; it lets tools tell the dock window from its edge strip, the cards and the panels.</summary>
     public string Title
     {
         get => _title;
@@ -55,7 +55,7 @@ internal sealed unsafe class LayeredWindow : IDisposable
     public WindowMessageHandler? MessageHandler { get; set; }
     public Action? Destroyed { get; set; }
 
-    /// <param name="title">Window caption. Not shown anywhere; it lets tools tell the dock window from its dee button, the cards and the panels.</param>
+    /// <param name="title">Window caption. Not shown anywhere; it lets tools tell the dock window from its edge strip, the cards and the panels.</param>
     /// <param name="topmost">Above ordinary windows, as the dock is. A card on our own desktop is not (see WidgetWindow).</param>
     public LayeredWindow(int x, int y, int width, int height, string title = "", bool topmost = true)
     {

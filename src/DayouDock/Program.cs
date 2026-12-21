@@ -16,8 +16,8 @@ internal static class Program
 
         if (args.Length > 0 && args[0] == "--spike")
             return Spike.SpikeRunner.Run(args[1..]);
-        if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot" || args[0] == "--dsnapshot"))
-            return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot", windowTitle: args[0] == "--dsnapshot" ? "DayouDock.Dee" : "DayouDock");
+        if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot" || args[0] == "--esnapshot"))
+            return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot", windowTitle: args[0] == "--esnapshot" ? "DayouDock.Edge" : "DayouDock");
         if (args.Length > 1 && args[0] == "--poke")
             return Diagnostics.Poke(args[1..]);
         if (args.Length > 2 && args[0] == "--launch")
@@ -55,11 +55,13 @@ internal static class Program
             bool isWindow = args[1].StartsWith("hwnd:", StringComparison.OrdinalIgnoreCase)
                 && (ulong.TryParse(args[1][5..], System.Globalization.NumberStyles.HexNumber, null, out handle)
                     || ulong.TryParse(args[1][5..], out handle));
-            System.Drawing.Bitmap? icon = isWindow ? IconLoader.FromWindow((nint)handle, size) : IconLoader.Load(args[1], size);
+            System.Drawing.Bitmap? icon = isWindow ? IconLoader.FromWindow((nint)handle, size, anySize: true) : IconLoader.Load(args[1], size);
             if (icon is null) { Console.WriteLine($"no icon for '{args[1]}' at {size}"); return 1; }
             int width = icon.Width, height = icon.Height;
             using (icon) icon.Save(args[3], System.Drawing.Imaging.ImageFormat.Png);
-            Console.WriteLine($"saved {width}x{height} (asked {size}) -> {args[3]}");
+            // A window's icon is told by its own size too: the dock takes it only when it is at least IconLoader.MinimumSize.
+            string own = isWindow ? $" (the window's own icon is {IconLoader.WindowIconWidth((nint)handle)?.ToString() ?? "unknown"} px)" : "";
+            Console.WriteLine($"saved {width}x{height} (asked {size}){own} -> {args[3]}");
             return 0;
         }
         if (args.Length > 1 && args[0] == "--apps")

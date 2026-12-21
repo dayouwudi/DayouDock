@@ -1,0 +1,200 @@
+# The edge strip: while the dock is hidden by edge hiding (or by a window), a strip along the bottom edge of the screen
+# feels the pointer, under the middle of the dock, although nothing is to be seen there (its picture is at an opacity
+# of 1/255). A pointer that rests in the strip brings the dock out without a click, and the dock stays out while the
+# pointer rests there; a pass along the edge is gone before the dwell is over and brings nothing out; the taskbar
+# does not slide out under it; once the pointer leaves the strip and the dock, the dock goes back; and the strip
+# costs nothing while idle. A touch or a click as a message does nothing: the pointer is not really there. Bringing
+# the dock out needs the real pointer, so that step moves it with SetCursorPos (which is not input: the check that
+# the user is away is not disturbed) and is skipped while the screen is locked. The dock runs with a configuration of
+# the test's own (see test-config.ps1); the user's is never touched.
+param([switch]$Always)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$root = (Resolve-Path "$PSScriptRoot\..").Path
+$exe = if (Test-Path "$root\dist\DayouDock.exe") { "$root\dist\DayouDock.exe" } else { "$root\src\DayouDock\bin\Release\net10.0-windows\win-x64\DayouDock.exe" }
+$out = "$PSScriptRoot\out"
+[void][IO.Directory]::CreateDirectory($out)
+. "$PSScriptRoot\test-config.ps1"
+Assert-UserAway -Always:$Always
+
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public struct EdgeRect { public int Left, Top, Right, Bottom; }
+public struct EdgePoint { public int X, Y; }
+public static class EdgeNative {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string className, string title);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out EdgeRect r);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out EdgePoint p);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(EdgePoint p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder name, int size);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+}
+'@
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+function Invoke-Dock { param([string[]]$DockArgs)
+    $p = Start-Process -FilePath $exe -ArgumentList $DockArgs -Wait -PassThru -WindowStyle Hidden
+    return $p.ExitCode
+}
+function Wait-Log { param([string]$Pattern, [int]$TimeoutMs = 15000)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        if ((Test-Path $log) -and (Select-String -Path $log -Pattern $Pattern -Quiet)) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return $false
+}
+function Get-Visibility { (Select-String -Path $log -Pattern 'visibility -> ' | Select-Object -Last 1).Line }
+function Get-SummonsCount { @(Select-String -Path $log -Pattern 'edge strip: the dock comes out').Count }
+function Get-EdgeWindow { [EdgeNative]::FindWindowW('DayouDock.LayeredWindow', 'DayouDock.Edge') }
+function Get-Rect($h) { $r = New-Object EdgeRect; if ($h -ne [IntPtr]::Zero) { [void][EdgeNative]::GetWindowRect($h, [ref]$r) }; return $r }
+function Get-TaskbarRect { Get-Rect ([EdgeNative]::FindWindowW('Shell_TrayWnd', $null)) }
+# What the strip reports when asked for a picture: "(window {...}, visible True, pointer out, not waiting)".
+function Get-EdgePicture { param([string]$Name)
+    [void](Invoke-Dock @('--esnapshot', "$out\$Name"))
+    $line = (Select-String -Path $log -Pattern 'edge strip: picture saved' | Select-Object -Last 1).Line
+    $i = $line.IndexOf('(window'); if ($i -lt 0) { return 'no picture' }
+    return $line.Substring($i)
+}
+# The greatest opacity in the strip's picture: the eye makes out nothing at 1/255, and a pixel at 0 would let the pointer through.
+function Get-MaxOpacity { param([string]$Path)
+    $bmp = [Drawing.Bitmap]::FromFile($Path)
+    try {
+        $max = 0
+        for ($y = 0; $y -lt $bmp.Height; $y += 3) { for ($x = 0; $x -lt $bmp.Width; $x += 5) { $a = $bmp.GetPixel($x, $y).A; if ($a -gt $max) { $max = $a } } }
+        return $max
+    } finally { $bmp.Dispose() }
+}
+# A touch is a WM_MOUSEMOVE at the centre of the strip, a click the button up there: messages, so they also work while the screen is locked.
+function Send-Edge { param([int]$Message)
+    $h = Get-EdgeWindow
+    if ($h -eq [IntPtr]::Zero) { return $false }
+    $r = Get-Rect $h
+    $x = [int](($r.Right - $r.Left) / 2); $y = [int](($r.Bottom - $r.Top) / 2)
+    [void][EdgeNative]::PostMessageW($h, $Message, [IntPtr]::Zero, [IntPtr](($y -shl 16) -bor $x))
+    return $true
+}
+function Point-IsOnTheStrip { param([int]$X, [int]$Y)
+    $p = New-Object EdgePoint; $p.X = $X; $p.Y = $Y
+    $c = New-Object System.Text.StringBuilder 128
+    [void][EdgeNative]::GetClassNameW([EdgeNative]::WindowFromPoint($p), $c, 128)
+    return $c.ToString() -eq 'DayouDock.LayeredWindow'
+}
+# While the screen is locked, Windows lays a window of its lock screen over everything: the pointer reaches nothing.
+function Screen-IsLocked {
+    $p = New-Object EdgePoint; $p.X = 960; $p.Y = 540
+    $c = New-Object System.Text.StringBuilder 128
+    [void][EdgeNative]::GetClassNameW([EdgeNative]::WindowFromPoint($p), $c, 128)
+    return $c.ToString() -eq 'LockScreenBackstopFrame'
+}
+
+$cursor = New-Object EdgePoint
+Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 400
+# Edge hiding with two pinned apps: the dock shows itself once at the start and then hides, which is when the strip appears.
+'{"Version":1,"ShowMode":"AutoHide","IconSize":64,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":true,"Pinned":[{"Target":"C:\\Windows\\explorer.exe","Name":"Explorer"},{"Target":"C:\\Windows\\System32\\notepad.exe","Name":"Notepad"}]}' | Set-Content -Encoding UTF8 $config
+
+try {
+    # Physical pixels for everything measured here, whatever the scaling of the screen.
+    [void][EdgeNative]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    [void][EdgeNative]::GetCursorPos([ref]$cursor)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Start-Process -FilePath $exe
+    $proc = $null
+    while ($sw.ElapsedMilliseconds -lt 20000) {
+        $proc = Get-Process DayouDock -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($proc -and (Test-Path $log) -and (Select-String -Path $log -Pattern 'ready in' -Quiet)) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    "startup: $($sw.ElapsedMilliseconds) ms until the dock reported 'started'"
+    $hidden = Wait-Log 'visibility -> hidden' 20000
+    "the entrance is over and the dock is hidden: $hidden   (expected True)"
+    Assert-UserStillAway 'startup'
+    $locked = Screen-IsLocked
+    "the screen is locked: $locked   (the steps with the real pointer are skipped then)"
+
+    # 1. The strip is there, under the middle of the dock, at the bottom edge of the screen, felt by the pointer and not seen.
+    $h = Get-EdgeWindow
+    $r = Get-Rect $h
+    $dock = Get-Rect ([EdgeNative]::FindWindowW('DayouDock.LayeredWindow', 'DayouDock'))
+    $sc = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $tb0 = Get-TaskbarRect
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    $stripMid = [int](($r.Left + $r.Right) / 2); $dockMid = [int](($dock.Left + $dock.Right) / 2)
+    $taskbarParks = $tb0.Top -ge ($sc.Bottom - 4)
+    "strip found: $($h -ne [IntPtr]::Zero); window $($r.Left),$($r.Top) ${w}x${ht} px, visible $([EdgeNative]::IsWindowVisible($h)); its middle at x=$stripMid, the dock window's at x=$dockMid; its bottom edge $($sc.Bottom - $r.Bottom) px from the screen's bottom, the work area's bottom $($sc.Bottom - $wa.Bottom) px from it; the taskbar $($tb0.Top),$($tb0.Bottom)   (expected: found and visible; middles within 2 px; thickness 6 px at 150% and 8 at 200%; length half the plate's, 360 px at least; bottom edge flush with the screen's bottom when the taskbar hides itself, with the work area's bottom otherwise)"
+    $px = $r.Left + 8; $py = $r.Top + [int]$ht / 2
+    "the pointer reaches the strip at its left end: $(Point-IsOnTheStrip $px $py)   (expected True: a pixel with no opacity at all would let it through)"
+    $pic = Get-EdgePicture 'edge-1-idle'
+    "at rest: $pic   (expected visible True, pointer out, not waiting)"
+    "   greatest opacity in its picture: $(Get-MaxOpacity "$out\edge-1-idle.png")   (expected 1)"
+    Assert-UserStillAway 'strip'
+
+    # 2. A touch as a message does nothing: Windows tells the strip at once that the pointer is not there, and the dwell is called off.
+    $summons0 = Get-SummonsCount
+    [void](Send-Edge 0x0200)
+    Start-Sleep -Milliseconds 500
+    "0.5 s after a touch (a message, the pointer elsewhere): $(Get-Visibility); summons: $((Get-SummonsCount) - $summons0)   (expected hidden; 0)"
+    "   the strip: $(Get-EdgePicture 'edge-2-touched')   (expected not waiting)"
+    # 3. A click as a message does nothing either: there is nothing to choose from the strip.
+    [void](Send-Edge 0x0202)
+    Start-Sleep -Milliseconds 500
+    "0.5 s after a click (a message): $(Get-Visibility)   (expected hidden)"
+    Assert-UserStillAway 'messages'
+
+    # 4. The real pointer resting on the strip: the dock comes out within a moment, without a click; the strip stays and
+    #    feels the pointer; the taskbar does not slide out; and the dock keeps out while the pointer rests there (past the
+    #    2.5 s a "show the dock" from the tray would last).
+    if (-not $locked) {
+        $summons0 = Get-SummonsCount
+        [void][EdgeNative]::SetCursorPos($stripMid, $r.Bottom - 2)
+        $sw.Restart()
+        $out2 = Wait-Log 'visibility -> shown' 3000
+        $ms = $sw.ElapsedMilliseconds
+        "pointer on the bottom edge under the dock: the dock came out: $out2, after $ms ms; summons: $((Get-SummonsCount) - $summons0)   (expected True within a few hundred ms; 1)"
+        Start-Sleep -Milliseconds 500
+        $tb1 = Get-TaskbarRect
+        "   0.5 s with the pointer there: $(Get-Visibility); the taskbar $($tb1.Top),$($tb1.Bottom)   (expected shown; as before: parked)"
+        "   the strip: $(Get-EdgePicture 'edge-4-out')   (expected visible True, pointer in)"
+        Start-Sleep -Milliseconds 3000
+        "   4 s with the pointer still there: $(Get-Visibility)   (expected shown: the pointer rests on the strip)"
+        Assert-UserStillAway 'resting'
+
+        # 5. From the strip up into the dock: the dock stays out while the pointer is in it; back where it was: the dock goes in.
+        [void][EdgeNative]::SetCursorPos($dockMid, [int](($dock.Top + $dock.Bottom) / 2))
+        Start-Sleep -Milliseconds 3000
+        "   3 s with the pointer inside the dock: $(Get-Visibility)   (expected shown)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 1500
+        "   1.5 s after the pointer left: $(Get-Visibility); the strip is visible: $([EdgeNative]::IsWindowVisible($h))   (expected hidden; True)"
+        Assert-UserStillAway 'walk'
+    }
+
+    # 6. A pass along the edge: the pointer in the strip and gone before the dwell is over brings nothing out.
+    if (-not $locked) {
+        $summons0 = Get-SummonsCount
+        [void][EdgeNative]::SetCursorPos($stripMid, $r.Bottom - 2)
+        Start-Sleep -Milliseconds 40
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 800
+        "a 40 ms pass over the strip, 0.8 s later: $(Get-Visibility); summons: $((Get-SummonsCount) - $summons0)   (expected hidden; 0)"
+        Assert-UserStillAway 'pass'
+    }
+
+    # 7. Idle cost with the strip armed and nothing showing: nothing may wake the process.
+    $proc.Refresh(); $cpu0 = $proc.TotalProcessorTime
+    Start-Sleep -Seconds 10
+    $proc.Refresh(); $cpu1 = $proc.TotalProcessorTime
+    "idle 10 s, dock hidden and the strip armed: cpu delta = $([math]::Round(($cpu1 - $cpu0).TotalMilliseconds)) ms, private = $([math]::Round($proc.PrivateMemorySize64 / 1MB, 1)) MB   (expected cpu delta under 100 ms)"
+    "--- the dock's log: edge strip, visibility, warnings ---"
+    Select-String -Path $log -Pattern 'edge strip: the|visibility|WARN|ERROR' | ForEach-Object { $_.Line }
+}
+finally {
+    [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+    Restore-UserDock
+}
