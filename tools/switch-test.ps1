@@ -15,7 +15,7 @@ Get-ChildItem $out -Filter 's[0-9]*-*.png' -ErrorAction SilentlyContinue | Remov
 Assert-UserAway -Always:$Always
 
 Add-Type -TypeDefinition @'
-using System; using System.Runtime.InteropServices;
+using System; using System.Text; using System.Runtime.InteropServices;
 public static class SwitchTestNative {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
@@ -26,9 +26,27 @@ public static class SwitchTestNative {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hgt, bool repaint);
     [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr h, ref WP p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
     public static string State(IntPtr h) {
         WP p = new WP(); p.Length = Marshal.SizeOf(p); GetWindowPlacement(h, ref p);
         return string.Format("iconic {0} in front {1} normal {2}x{3}", IsIconic(h), GetForegroundWindow() == h, p.Normal.R - p.Normal.L, p.Normal.B - p.Normal.T);
+    }
+    public static RECT DockRect() {
+        // Physical pixels, whatever the scaling: the thread says it is per-monitor DPI aware before it asks.
+        IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        RECT r; GetWindowRect(FindWindowW("DayouDock.LayeredWindow", "DayouDock"), out r);
+        SetThreadDpiAwarenessContext(old);
+        return r;
+    }
+    public static bool Locked() {
+        POINT p = new POINT(); p.X = 960; p.Y = 540;
+        StringBuilder s = new StringBuilder(128);
+        GetClassNameW(WindowFromPoint(p), s, 128);
+        return s.ToString() == "LockScreenBackstopFrame";
     }
 }
 '@
@@ -64,28 +82,32 @@ function Start-Map {
     if ($fresh.Count -eq 0) { throw 'Character Map did not show a window' }
     return $fresh[0]
 }
-function Find-TileX { param([string]$Name)
-    # The icon's centre in the dock window is found by sweeping messages along the icons and reading the hover log.
-    $last = (Get-Content $log).Count
-    for ($x = 60; $x -le 500; $x += 6) {
-        [void](Invoke-Dock @('--poke', "move:$x,128", 'wait:40'))
-        $lines = @(Get-Content $log | Select-Object -Skip $last)
-        $last = (Get-Content $log).Count
-        if ($lines | Where-Object { $_ -like "*hover -> $Name*" }) { return $x }
-    }
-    throw "no icon named $Name on the dock"
+function Click-Tile { param([int]$X, [int]$Y)
+    [void](Invoke-Dock @('--poke', "move:$X,$Y", 'wait:150', "down:$X,$Y", "up:$X,$Y", 'wait:1500'))
 }
-function Click-Tile { param([int]$X)
-    [void](Invoke-Dock @('--poke', "move:$X,128", 'wait:150', "down:$X,128", 'up:$X,128', 'wait:1500'))
+# Where the second icon (Character Map) is, in window pixels, from the dock's own numbers: shadow 20 + plate side 22
+# + one slot of 64 + 11 DIP + half an icon; the icon row's centre 62 DIP above the window's bottom edge. Magnification is
+# off in this test's configuration on purpose: with it on, a synthesized move enlarges icons and pushes their neighbours
+# before the leave that follows at once, and a sweep of moves then hits icons one slot off (2026-12-21 night).
+function Tile-Point {
+    $scale = 0.0
+    foreach ($line in (Get-Content $log)) { if ($line -match 'ready in .* dpi ([0-9.]+),') { $scale = [double]$Matches[1] } }
+    if ($scale -eq 0.0) { throw 'no scale in the dock log' }
+    $Px = { param([double]$dip) [int][Math]::Round($dip * $scale) }
+    $r = [SwitchTestNative]::DockRect()
+    $x = (& $Px 42) + (& $Px 75) + (& $Px 32)
+    $y = ($r.B - $r.T) - (& $Px 62)
+    return @($x, $y, $scale, ($r.R - $r.L), ($r.B - $r.T))
 }
 
 $maps = @()
 try {
-    # Explorer and Character Map on the dock; running apps shown.
-    '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":64,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":true,"Pinned":[' +
+    # Explorer and Character Map on the dock; running apps shown; magnification off (see Tile-Point).
+    '{"Version":1,"Edge":"Bottom","ShowMode":"Always","IconSize":64,"Magnification":1.0,"ShowRunningApps":true,"FirstRunDone":true,"Pinned":[' +
         '{"Target":"C:\\WINDOWS\\explorer.exe","Name":"Explorer"},' +
         '{"Target":"C:\\WINDOWS\\system32\\charmap.exe","Name":"Character Map"}]}' | Set-Content -Encoding UTF8 $config
     Start-Dock
+    "the screen is locked: $([SwitchTestNative]::Locked())   (then no window gets to the front: 'in front' below cannot be verified)"
     $maps = @((Start-Map), (Start-Map))
     $big = $maps[0].MainWindowHandle
     $small = $maps[1].MainWindowHandle
@@ -96,14 +118,15 @@ try {
     "big window before:   $([SwitchTestNative]::State($big))   (expected normal about 1100x760)"
     "small window before: $([SwitchTestNative]::State($small))   (expected normal about 360x420 or its minimum)"
 
-    $x = Find-TileX 'Character Map'
-    "the Character Map icon is at x $x in the dock window"
+    $pt = Tile-Point
+    $x = $pt[0]; $y = $pt[1]
+    "scale $($pt[2]), window $($pt[3])x$($pt[4]): the Character Map icon at $x,$y in the dock window"
 
     # Both minimized: a click brings up the big one.
     [void][SwitchTestNative]::ShowWindow($big, 6)
     [void][SwitchTestNative]::ShowWindow($small, 6)
     Start-Sleep -Milliseconds 1200
-    Click-Tile $x
+    Click-Tile $x $y
     "after a click, big window:   $([SwitchTestNative]::State($big))   (expected iconic False in front True)"
     "after a click, small window: $([SwitchTestNative]::State($small))   (expected iconic True in front False)"
     [void](Invoke-Dock @('--snapshot', "$out\s1-big-up"))
@@ -115,7 +138,7 @@ try {
     [void][SwitchTestNative]::ShowWindow($big, 6)
     [void][SwitchTestNative]::ShowWindow($small, 6)
     Start-Sleep -Milliseconds 1200
-    Click-Tile $x
+    Click-Tile $x $y
     "after the small one was in front last, big window:   $([SwitchTestNative]::State($big))   (expected iconic False in front True)"
     "after the small one was in front last, small window: $([SwitchTestNative]::State($small))   (expected iconic True in front False)"
 
@@ -129,13 +152,13 @@ try {
     [void][SwitchTestNative]::ShowWindow($big, 6)
     [void][SwitchTestNative]::ShowWindow($small, 6)
     Start-Sleep -Milliseconds 1200
-    Click-Tile $x
+    Click-Tile $x $y
     "two big windows, the grown one in front last: grown window $([SwitchTestNative]::State($small))   (expected iconic False in front True)"
     "two big windows, the grown one in front last: big window   $([SwitchTestNative]::State($big))   (expected iconic True in front False)"
     [void](Invoke-Dock @('--snapshot', "$out\s2-grown-up"))
 
     "--- dock log: the switches ---"
-    Get-Content $log | Select-String -Pattern 'switch to window|click on|WARN|ERROR' | ForEach-Object { $_.Line }
+    Select-String -Path $log -Encoding UTF8 -Pattern 'switch to window|click on|WARN|ERROR' | ForEach-Object { $_.Line.Substring(0, [Math]::Min(200, $_.Line.Length)) }
 }
 finally {
     foreach ($m in $maps) { $p = Get-Process -Id $m.Id -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() } }

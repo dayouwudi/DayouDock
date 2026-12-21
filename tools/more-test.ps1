@@ -18,6 +18,9 @@ using System; using System.Runtime.InteropServices;
 public static class MoreTestNative {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 '@
 
@@ -97,19 +100,29 @@ try {
     Start-Sleep -Milliseconds 3500   # let the sheet's memory trim finish before the dock is driven again
     [void](Invoke-Dock @('--snapshot', "$out\m3b-dock"))
 
-    # Icon centres in the dock window (64-dip icons at 125 %, 80 px + 13.75 px gaps, plate starts at 52.5 px).
-    function Center($index) { [int](52.5 + $index * 93.75 + 40) }
+    # Icon centres in the dock window, in dip from the dock's own numbers (shadow margin 20, plate side pad 22, icons 64
+    # with gaps of 11) scaled by what the dock logged for this screen; icon rows sit 55 dip above the window's bottom edge.
+    $scale = 1.0
+    $m = Select-String -Path $log -Pattern ' dpi ([0-9.]+),' | Select-Object -First 1
+    if ($m) { $scale = [double]$m.Matches[0].Groups[1].Value }
+    function Px($dip) { [int][Math]::Round($dip * $scale) }
+    function Center($index) { (Px 20) + (Px 22) + $index * ((Px 64) + (Px 11)) + [int]((Px 64) / 2) }
+    $dockRect = New-Object MoreTestNative+RECT
+    [void][MoreTestNative]::SetThreadDpiAwarenessContext([IntPtr](-4))   # physical pixels from here on, whatever the scaling
+    [void][MoreTestNative]::GetWindowRect([MoreTestNative]::FindWindowW('DayouDock.LayeredWindow', 'DayouDock'), [ref]$dockRect)
+    $rowY = ($dockRect.Bottom - $dockRect.Top) - (Px 55)
+    "icon row at y=$rowY px, the first icon's centre at x=$(Center 0) px, scale $scale"
     $onDock = @(Get-Groups $config | Where-Object { $_ -notlike '*=More' }).Count
     $moreX = Center $onDock     # the "more apps" icon closes the dock's icons: Explorer, Calculator, Settings
 
     # Dragging a dock icon onto the "more apps" icon keeps it there; the icon itself does not drag.
     $x0 = Center 0
-    Invoke-Dock @('--poke', "down:$x0,128", "move:$($x0 + 20),128", 'wait:80', "move:$($x0 + 110),128", 'wait:80', "move:$moreX,128", 'wait:400', "up:$moreX,128", 'wait:900')
+    Invoke-Dock @('--poke', "down:$x0,$rowY", "move:$($x0 + 20),$rowY", 'wait:80', "move:$($x0 + (Px 70)),$rowY", 'wait:80', "move:$moreX,$rowY", 'wait:400', "up:$moreX,$rowY", 'wait:900')
     "config after dragging the first icon onto the more-apps icon: $((Get-Groups $config) -join ' | ')"
     $moreX = Center ($onDock - 1)
-    Invoke-Dock @('--poke', "down:$moreX,128", "move:$moreX,80", 'wait:120', "move:$moreX,20", 'wait:300', "up:$moreX,20", 'wait:600')
+    Invoke-Dock @('--poke', "down:$moreX,$rowY", "move:$moreX,$($rowY - (Px 40))", 'wait:120', "move:$moreX,$($rowY - (Px 90))", 'wait:300', "up:$moreX,$($rowY - (Px 90))", 'wait:600')
     "config after trying to drag the more-apps icon away: $((Get-Groups $config) -join ' | ')   (expected unchanged)"
-    Invoke-Dock @('--poke', "move:$moreX,128", "down:$moreX,128", "up:$moreX,128", 'wait:1500')
+    Invoke-Dock @('--poke', "move:$moreX,$rowY", "down:$moreX,$rowY", "up:$moreX,$rowY", 'wait:1500')
     "sheet shown after a click on the more-apps icon: $(Test-SheetShown)   (expected True)"
     Invoke-Dock @('--poke', 'prclick:20,20', 'wait:900')
 
