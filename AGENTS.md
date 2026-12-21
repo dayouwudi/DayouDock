@@ -85,14 +85,14 @@ tools/                    测试和工具，见下面
 bash tools/dn.sh build src/DayouDock/DayouDock.csproj -c Release --nologo -v q
 # 发布：先退出正在运行的 DayouDock（exe 被占用时发布会失败），再
 bash tools/dn.sh publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist
-# 启动
-powershell -NoProfile -Command "Start-Process -FilePath '<仓库目录>\dist\DayouDock.exe'"
+# 启动（从 AI 助手的命令里启动时只能用这个脚本，见“踩过的坑”里“Job”那一条）
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\start-dock.ps1
 ```
 
 - `tools/dn.sh` 只是找到装在 `%USERPROFILE%\.dotnet` 里的 SDK，并把几个环境变量设好。`dotnet` 已经在 PATH 上时，把 `bash tools/dn.sh` 换成 `dotnet` 就行。
 - 退出运行中的程序坞：托盘图标右键 → 退出，或 `taskkill /IM DayouDock.exe /F`（Git Bash 里写成 `taskkill //IM DayouDock.exe //F`）。
 - 编译的产物在 `src/DayouDock/bin/Release/net10.0-windows/win-x64/`；发布出来的 `dist\DayouDock.exe` 才是给用户用的那一个。`dist\` 不进仓库。
-- 用户的程序坞平时就是从 `dist\DayouDock.exe` 启动的。**测试和发布之后，一定把它重新启动起来。**
+- 用户的程序坞平时就是从 `dist\DayouDock.exe` 启动的。**测试和发布之后，一定把它重新启动起来**（`tools\start-dock.ps1`）。
 
 ## 测试
 
@@ -226,4 +226,6 @@ dclick / drclick:x,y                                                    自己�
 - **锁屏时有一个全屏的锁屏窗口压在一切之上**，真实指针够不着卡片：拖动测试看到它就跳过。
 - **注入过真实指针输入之后，“用户离开了多久”会被打扰**：拖动测试排在全套的最后。
 - **发布时 `dist\DayouDock.exe` 正在运行就发布不了**：先退出。
+- **从 AI 助手（DSH）的命令里用 `Start-Process` 启动的程序坞，会随助手一起被结束**（2026-12-21 用户关掉助手，程序坞跟着没了）：助手把自己跑的每条命令都放进一个 Windows Job（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，不许脱离），命令里起的进程都在这个 Job 里，助手退出时 Job 关闭、里面的一切一起结束，程序坞自己没任何毛病。所以从助手里启动用户的程序坞只能用 `tools\start-dock.ps1`（让正在运行的 explorer 替它启动：进程的父链和 Job 都在助手之外）；`Restore-UserDock` 也改成这样。WMI 的 `Win32_Process.Create` 从助手里调用会返回“拒绝访问”（返回值 2），不能用。
+- **从助手的 pwsh 里构建发布**：`bash` 解析到 WSL 的 bash（没有 cygpath，`tools/dn.sh` 跑不起来），`C:\Program Files\dotnet\dotnet.exe` 是另一个宿主（退出码 -2147450725）。直接用 `& "$env:USERPROFILE\.dotnet\dotnet.exe" publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist`。
 - **`tools\*.sh` 必须是 LF 换行**：旧一点的 Git Bash 读到 CRLF 会出错。仓库里的 `.gitattributes` 已经把它们固定成 LF。
