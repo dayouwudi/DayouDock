@@ -49,9 +49,13 @@ internal static class Program
         if (args.Length > 3 && args[0] == "--icon")
         {
             // Development aid: the picture the shell hands out for one item at one size, saved as it came (no tile
-            // built around it).
+            // built around it). "hwnd:<handle>" (hex or decimal) asks a window for its own icon instead.
             int size = int.TryParse(args[2], out int askedIcon) ? askedIcon : 256;
-            System.Drawing.Bitmap? icon = IconLoader.Load(args[1], size);
+            ulong handle = 0;
+            bool isWindow = args[1].StartsWith("hwnd:", StringComparison.OrdinalIgnoreCase)
+                && (ulong.TryParse(args[1][5..], System.Globalization.NumberStyles.HexNumber, null, out handle)
+                    || ulong.TryParse(args[1][5..], out handle));
+            System.Drawing.Bitmap? icon = isWindow ? IconLoader.FromWindow((nint)handle, size) : IconLoader.Load(args[1], size);
             if (icon is null) { Console.WriteLine($"no icon for '{args[1]}' at {size}"); return 1; }
             int width = icon.Width, height = icon.Height;
             using (icon) icon.Save(args[3], System.Drawing.Imaging.ImageFormat.Png);

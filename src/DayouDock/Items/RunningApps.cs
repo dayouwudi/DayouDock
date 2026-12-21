@@ -239,6 +239,46 @@ internal sealed class RunningApps : IDisposable
         return path;
     }
 
+    /// <summary>
+    /// Every running process with the id of its parent, from one pass over the toolhelp process list (a millisecond
+    /// or so, a few hundred rows). Only take one while there is a question to answer; nothing keeps it.
+    /// </summary>
+    public static Dictionary<uint, uint> ParentMap()
+    {
+        var parents = new Dictionary<uint, uint>();
+        nint snapshot = Win32.CreateToolhelp32Snapshot(Win32.TH32CS_SNAPPROCESS, 0);
+        if (snapshot == -1) return parents;
+        try
+        {
+            var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
+            if (Win32.Process32FirstW(snapshot, ref entry))
+            {
+                do { parents[entry.th32ProcessID] = entry.th32ParentProcessID; } while (Win32.Process32NextW(snapshot, ref entry));
+            }
+        }
+        finally { Win32.CloseHandle(snapshot); }
+        return parents;
+    }
+
+    /// <summary>
+    /// Whether a window's process was started, directly or through a chain of launchers, by <paramref name="ancestorProcessId"/>:
+    /// what the dock launched may be a stub exe, a script host or a package manager, and the window belongs to a
+    /// grandchild. A parent that has exited keeps its id in the child's record, so chains stay intact for a while;
+    /// sixteen levels is far more than any launcher needs.
+    /// </summary>
+    public static bool DescendsFrom(Dictionary<uint, uint> parents, uint processId, uint ancestorProcessId)
+    {
+        if (processId == 0 || ancestorProcessId == 0) return false;
+        uint pid = processId;
+        for (int depth = 0; depth < 16; depth++)
+        {
+            if (pid == ancestorProcessId) return true;
+            if (!parents.TryGetValue(pid, out uint parent) || parent == 0) return false;
+            pid = parent;
+        }
+        return false;
+    }
+
     private static string TitleOf(nint hwnd)
     {
         int length = Win32.GetWindowTextLengthW(hwnd);

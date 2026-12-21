@@ -47,6 +47,22 @@ internal struct SHELLEXECUTEINFO
 [StructLayout(LayoutKind.Sequential)]
 internal struct COPYDATASTRUCT { public nint dwData; public int cbData; public nint lpData; }
 
+/// <summary>One row of the toolhelp process list: enough of it to walk from a process up to its ancestors.</summary>
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal struct PROCESSENTRY32W
+{
+    public uint dwSize;
+    public uint cntUsage;
+    public uint th32ProcessID;
+    public nint th32DefaultHeapID;
+    public uint th32ModuleID;
+    public uint cntThreads;
+    public uint th32ParentProcessID;
+    public int pcPriClassBase;
+    public uint dwFlags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+}
+
 /// <summary>Win32 pieces beyond windowing: shell, menus, timers, window enumeration.</summary>
 internal static partial class Win32
 {
@@ -55,7 +71,12 @@ internal static partial class Win32
     public const uint WM_COPYDATA = 0x004A, SMTO_NORMAL = 0x0000;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const int SW_SHOWNORMAL = 1, SW_SHOW = 5, SW_MINIMIZE = 6, SW_RESTORE = 9;
-    public const uint SEE_MASK_NOASYNC = 0x00000100;
+    public const uint SEE_MASK_NOASYNC = 0x00000100, SEE_MASK_NOCLOSEPROCESS = 0x00000040;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
+    public const uint WM_GETICON = 0x007F, ICON_BIG = 1, ICON_SMALL2 = 2;
+    public const int GCLP_HICON = -14, GCLP_HICONSM = -34;
+    public const uint DI_NORMAL = 0x0003;
+    public const uint TH32CS_SNAPPROCESS = 0x00000002;
     public const uint TPM_RIGHTBUTTON = 0x0002, TPM_NONOTIFY = 0x0080, TPM_RETURNCMD = 0x0100;
     public const uint MF_STRING = 0x0000, MF_POPUP = 0x0010, MF_SEPARATOR = 0x0800, MF_BYPOSITION = 0x0400;
     public const uint MF_UNCHECKED = 0x0000, MF_CHECKED = 0x0008, MF_ENABLED = 0x0000, MF_DISABLED = 0x0002;
@@ -171,12 +192,34 @@ internal static partial class Win32
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern int GetApplicationUserModelId(nint process, ref uint length, StringBuilder appId);
 
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    internal static extern uint GetProcessId(nint process);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    internal static extern nint CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    internal static extern bool Process32FirstW(nint snapshot, ref PROCESSENTRY32W entry);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    internal static extern bool Process32NextW(nint snapshot, ref PROCESSENTRY32W entry);
+
     // --- user32: monitors, misc ---
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern nint FindWindowW(string className, string? windowName);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     internal static extern nint SendMessageTimeoutW(nint hWnd, uint msg, nint wParam, ref COPYDATASTRUCT lParam, uint flags, uint timeout, out nint result);
+
+    /// <summary>The plain variant: asks a window of another process for something small without waiting forever.</summary>
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    internal static extern nint SendMessageTimeoutW(nint hWnd, uint msg, nint wParam, nint lParam, uint flags, uint timeout, out nint result);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    internal static extern nint GetClassLongPtrW(nint hWnd, int index);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool DrawIconEx(nint hdc, int x, int y, nint icon, int width, int height, uint step, nint brush, uint flags);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern nint MonitorFromWindow(nint hwnd, uint flags);

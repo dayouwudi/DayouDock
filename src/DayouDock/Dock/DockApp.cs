@@ -23,7 +23,7 @@ internal enum Cmd : uint
     SizeSmall, SizeMedium, SizeLarge,
     MagOff, MagSmall, MagMedium, MagLarge,
     AutoStart, ItemOpen, ItemNew, ItemCloseWindow, ItemPin, ItemUnpin, ItemShowInFolder, AddFile,
-    MoreOpen, ItemToMore, ItemPinToMore, OverflowOpen,
+    MoreOpen, ItemToMore, ItemPinToMore, OverflowOpen, ItemForgetAliases,
     DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
     HideTaskbar,
@@ -32,6 +32,8 @@ internal enum Cmd : uint
     CalendarToggle, CalendarBackToDefault,
     /// <summary>From here on: a time zone in the menu as it was shown (see <see cref="_zoneMenu"/>).</summary>
     ClockZoneBase = 1000,
+    /// <summary>From here on: the n-th pinned app in the "same app as…" submenu of a running app that is not pinned.</summary>
+    ItemTieBase = 2000,
 }
 
 /// <summary>
@@ -115,6 +117,7 @@ internal sealed class DockApp : IDisposable
     private readonly OwnDesktop _desktop;
     private readonly DesktopWidgets _widgets;
     private readonly List<string> _zoneMenu = new();   // the time zones the menu that is up lists, in its order
+    private readonly List<DockItem> _tieMenu = new();   // the pinned apps the "same app as…" submenu that is up lists, in its order
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
     private bool _exitRequested;
@@ -400,7 +403,9 @@ internal sealed class DockApp : IDisposable
         {
             DockItem item = _iconQueue.Dequeue();
             if (!_pinned.Contains(item) && !_runningItems.ContainsValue(item)) continue;   // removed meanwhile
-            Bitmap? icon = item.Info.IconSource.Length > 0 ? IconLoader.Load(item.Info.IconSource) : null;
+            // A running app that is not pinned is asked for its window's icon first; what the exe carries comes second.
+            Bitmap? icon = item.Info.Window != 0 ? IconLoader.FromWindow(item.Info.Window) : null;
+            if (icon is null && item.Info.IconSource.Length > 0) icon = IconLoader.Load(item.Info.IconSource);
             if (icon is null)
             {
                 Log.Warn($"no icon available for '{item.Info.Name}' (source: {item.Info.IconSource}), keeping its lettered tile");
@@ -708,9 +713,17 @@ internal sealed class DockApp : IDisposable
         foreach (DockItem item in _pinned) byKey[item.Key] = item;
 
         bool listChanged = false;
+        Dictionary<uint, uint>? parents = null;   // the process tree, taken at most once per sync, and only when a window may be a launcher's child
         foreach (AppWindow window in _running.Windows)
         {
-            if (!byKey.TryGetValue(window.Key, out DockItem? item))
+            if (!byKey.TryGetValue(window.Key, out DockItem? item) && PinnedFor(window, ref parents) is DockItem owner)
+            {
+                item = owner;
+                byKey[window.Key] = item;   // the other windows of that process follow without asking again
+                // It may have stood among the running apps until now (the tie was made by hand): that stand-in is gone.
+                if (_runningItems.Remove(window.Key, out DockItem? standIn)) { standIn.Dispose(); listChanged = true; }
+            }
+            if (item is null)
             {
                 if (!_config.ShowRunningApps) continue;
                 if (!_runningItems.TryGetValue(window.Key, out item))
@@ -745,6 +758,62 @@ internal sealed class DockApp : IDisposable
         }
     }
 
+    /// <summary>
+    /// The pinned item a window belongs to when its key is not that item's own. Three ways, in order: the same
+    /// program under another name, learned before; a launcher's child that lives under what the shortcut points at
+    /// (Doubao's stub in Application\ starts app\Doubao.exe); a process descended from what the dock itself started
+    /// a moment ago (the delaware ai agent shortcut runs a script that starts electron.exe). Whatever matched is
+    /// written into <see cref="PinnedItem.AlsoKnownAs"/>, so from then on it is a plain lookup that survives restarts.
+    /// Only program paths are tied: store apps and "explorer" already match exactly.
+    /// </summary>
+    private DockItem? PinnedFor(AppWindow window, ref Dictionary<uint, uint>? parents)
+    {
+        string key = window.Key;
+        if (key.Length < 3 || key[1] != ':' || !File.Exists(key)) return null;
+        string fileName = Path.GetFileName(key);
+        string? folder = Path.GetDirectoryName(key);
+        double now = _clock.Elapsed.TotalSeconds;
+        foreach (DockItem item in _pinned)
+        {
+            if (item.Pinned is not { } pinned) continue;
+            if (pinned.AlsoKnownAs.Contains(key, StringComparer.OrdinalIgnoreCase)) return item;
+            if (folder is not null
+                && string.Equals(Path.GetFileName(item.Key), fileName, StringComparison.OrdinalIgnoreCase)
+                && folder.StartsWith(Path.GetDirectoryName(item.Key)?.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                Learn(pinned, key);
+                return item;
+            }
+            // A minute is enough for a script to boot its app through a package manager, and process ids are not reused that fast.
+            if (item.LaunchedProcessId != 0 && now - item.LaunchedAt < 60)
+            {
+                parents ??= RunningApps.ParentMap();
+                if (RunningApps.DescendsFrom(parents, window.ProcessId, item.LaunchedProcessId))
+                {
+                    item.LaunchedProcessId = 0;
+                    Learn(pinned, key);
+                    return item;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void Learn(PinnedItem pinned, string key)
+    {
+        pinned.AlsoKnownAs.Add(key);
+        _config.Save();
+        Log.Info($"windows of '{key}' belong to '{pinned.Target}' from now on");
+    }
+
+    /// <summary>By hand, from the menu of a running app: its windows are the pinned item's from now on.</summary>
+    private void TieByHand(DockItem running, DockItem pinned)
+    {
+        if (running.Pinned is not null || pinned.Pinned is not { } target || running == pinned) return;
+        Learn(target, running.Key);
+        SyncWindows();
+    }
+
     private DockItem CreateRunningItem(AppWindow window)
     {
         string key = window.Key;
@@ -760,6 +829,8 @@ internal sealed class DockApp : IDisposable
             Key = key,
             IconSource = isFile ? key : "",
         };
+        // The window knows its own icon, which is often the real one where the exe only has a generic one.
+        info = info.Showing(window.Hwnd);
         var item = new DockItem { Info = info, Order = _nextOrder++ };
         PrepareSprites(item);
         return item;
@@ -1246,23 +1317,30 @@ internal sealed class DockApp : IDisposable
     {
         if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
         if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
-        bool ok = LaunchInfo(item.Info);
+        bool ok = LaunchInfo(item.Info, out uint processId);
         StartBounce(item, ok ? 1 : 3);
         if (ok && !item.HasWindows)
         {
             item.LaunchPending = true;
+            // What was started is remembered for a moment: windows that come up from a launcher's child are recognised by it.
+            item.LaunchedProcessId = processId;
+            item.LaunchedAt = _clock.Elapsed.TotalSeconds;
             int index = _visible.IndexOf(item);
             if (index >= 0) Win32.SetTimer(_window.Handle, (nint)((int)TimerId.LaunchBase + index), LaunchTimeoutMs, 0);
         }
     }
 
     /// <summary>Hands a target to the shell, exactly as a click on its icon does. True when the shell accepted it.</summary>
-    private static bool LaunchInfo(ItemInfo info)
+    private static bool LaunchInfo(ItemInfo info) => LaunchInfo(info, out _);
+
+    /// <summary>As above, and gives the id of the process that was started (0 when the shell named another program to do it).</summary>
+    private static bool LaunchInfo(ItemInfo info, out uint processId)
     {
+        processId = 0;
         var sei = new SHELLEXECUTEINFO
         {
             cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
-            fMask = Win32.SEE_MASK_NOASYNC,
+            fMask = Win32.SEE_MASK_NOASYNC | Win32.SEE_MASK_NOCLOSEPROCESS,
             hwnd = 0,
             lpVerb = null,
             lpFile = info.Target,
@@ -1272,6 +1350,11 @@ internal sealed class DockApp : IDisposable
         };
         bool ok = Win32.ShellExecuteExW(ref sei);
         if (!ok) Log.Warn($"launch failed for '{info.Name}' ({info.Target}): error {Marshal.GetLastWin32Error()}");
+        if (sei.hProcess != 0)
+        {
+            processId = Win32.GetProcessId(sei.hProcess);
+            Win32.CloseHandle(sei.hProcess);
+        }
         return ok;
     }
 
@@ -2058,11 +2141,28 @@ internal sealed class DockApp : IDisposable
         {
             menu.Item(Cmd.ItemUnpin, "从程序坞移除");
             menu.Item(Cmd.ItemToMore, "移到“更多应用”");
+            // Other programs learned to be the same app (a launcher's real exe): one line to undo it.
+            int others = item.Pinned.AlsoKnownAs.Count;
+            if (others == 1) menu.Item(Cmd.ItemForgetAliases, $"不再把“{Path.GetFileName(item.Pinned.AlsoKnownAs[0])}”当作它");
+            else if (others > 1) menu.Item(Cmd.ItemForgetAliases, $"不再把另外 {others} 个程序当作它");
         }
         else
         {
             menu.Item(Cmd.ItemPin, KeptInMore(item.Key) ? "从“更多应用”移到程序坞" : "保留在程序坞");
             menu.Item(Cmd.ItemPinToMore, "放到“更多应用”");
+            // The dock did not recognise this running app as one of its own: the user can say which one it is.
+            if (item.HasWindows && _pinned.Count > 0)
+            {
+                _tieMenu.Clear();
+                menu.Submenu("和程序坞里的某个图标是同一个应用", sub =>
+                {
+                    foreach (DockItem pinned in _pinned)
+                    {
+                        sub.Item((Cmd)((int)Cmd.ItemTieBase + _tieMenu.Count), pinned.Info.Name);
+                        _tieMenu.Add(pinned);
+                    }
+                });
+            }
         }
         if (File.Exists(item.Info.Target)) menu.Item(Cmd.ItemShowInFolder, "打开文件所在的位置");
         menu.Separator();
@@ -2168,6 +2268,14 @@ internal sealed class DockApp : IDisposable
             case Cmd.ItemUnpin when item is not null: Unpin(item); break;
             case Cmd.ItemToMore when item is { Pinned: not null } && item != _moreEntry: Move(item.Pinned, AppGroup.More); break;
             case Cmd.ItemPinToMore when item is not null && item.Pinned is null: PinToMore(item); break;
+            case Cmd.ItemForgetAliases when item is { Pinned: not null }:
+                item.Pinned.AlsoKnownAs.Clear();
+                _config.Save();
+                SyncWindows();
+                break;
+            case Cmd tie when (int)tie >= (int)Cmd.ItemTieBase && (int)tie - (int)Cmd.ItemTieBase < _tieMenu.Count && item is not null:
+                TieByHand(item, _tieMenu[(int)tie - (int)Cmd.ItemTieBase]);
+                break;
             case Cmd.MoreOpen when item == _moreEntry: ShowPicker(SheetMode.More); break;
             case Cmd.OverflowOpen when item == _overflowEntry: ShowPicker(SheetMode.Running); break;
             case Cmd.DesktopWallpaper: PickWallpaper(); break;

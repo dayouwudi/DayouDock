@@ -22,6 +22,13 @@ internal sealed class DockItem
     /// <summary>Launched but no window has shown up yet (gets the repeated "failed" bounce).</summary>
     public bool LaunchPending { get; set; }
 
+    /// <summary>
+    /// The process the dock itself started for this item last time (0: none or too long ago to matter) and when:
+    /// a launcher's windows are recognised by descending from it while it is fresh (<see cref="DockApp.PinnedFor"/>).
+    /// </summary>
+    public uint LaunchedProcessId { get; set; }
+    public double LaunchedAt { get; set; }
+
     /// <summary>True once the real shell icon has been rendered into <see cref="Sprites"/> (false: lettered placeholder).</summary>
     public bool HasRealIcon { get; set; }
 

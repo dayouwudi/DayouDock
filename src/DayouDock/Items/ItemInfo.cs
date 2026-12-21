@@ -20,7 +20,19 @@ public sealed class ItemInfo
     public required string Key { get; init; }
     /// <summary>Parsing name the icon is fetched from (shortcuts carry better icons than their targets).</summary>
     public string IconSource { get; init; } = "";
+    /// <summary>
+    /// A window that already shows this thing, for a running app that is not pinned: its icon is asked from the
+    /// window first (<see cref="Platform.IconLoader.FromWindow"/>). Zero for everything else.
+    /// </summary>
+    public nint Window { get; init; }
     public bool IsFolder { get; init; }
+
+    /// <summary>The same thing, known by one of its open windows (the icon is then asked from the window).</summary>
+    public ItemInfo Showing(nint window) => new()
+    {
+        Target = Target, Arguments = Arguments, WorkingDirectory = WorkingDirectory,
+        Name = Name, Key = Key, IconSource = IconSource, Window = window, IsFolder = IsFolder,
+    };
 }
 
 /// <summary>What the system picker is opened for.</summary>

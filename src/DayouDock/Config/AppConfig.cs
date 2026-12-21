@@ -76,6 +76,14 @@ public sealed class PinnedItem
 
     /// <summary>On the dock, or in the "more apps" sheet. Files written before this existed have no such line: the dock.</summary>
     public AppGroup Group { get; set; } = AppGroup.Dock;
+
+    /// <summary>
+    /// Full paths of the programs whose windows belong to this item although they are not what it launches: what a
+    /// launcher started (Doubao's stub starts app\Doubao.exe; the delaware ai agent shortcut runs a script that starts
+    /// electron.exe). The dock learns them when it sees such windows come up, or the user ties them by hand; empty
+    /// for a plain program whose windows are its own.
+    /// </summary>
+    public List<string> AlsoKnownAs { get; set; } = new();
 }
 
 public sealed partial class AppConfig

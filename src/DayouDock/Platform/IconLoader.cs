@@ -69,4 +69,50 @@ internal static unsafe class IconLoader
         straight.Dispose();
         return result;
     }
+
+    /// <summary>
+    /// The icon a window shows for itself, the one Alt+Tab and the taskbar use: asked from the window first and from
+    /// its window class second. Preferred over the exe's icon for a running app that is not pinned: an Electron app,
+    /// or anything that sets its icon at run time, shows its real face here and only a generic one on its exe.
+    /// The icon belongs to the window and is never destroyed here.
+    /// </summary>
+    public static Bitmap? FromWindow(nint hwnd, int size = 256)
+    {
+        nint icon = WindowIcon(hwnd);
+        if (icon == 0) return null;
+        try
+        {
+            var straight = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            try
+            {
+                using Graphics g = Graphics.FromImage(straight);
+                nint hdc = g.GetHdc();
+                try
+                {
+                    // A fresh 32-bpp bitmap is all transparent zeros, so drawing with DI_NORMAL leaves the icon's own
+                    // colours and alpha in the pixels, scaled to the size asked for.
+                    if (!Win32.DrawIconEx(hdc, 0, 0, icon, size, size, 0, 0, Win32.DI_NORMAL)) return null;
+                }
+                finally { g.ReleaseHdc(hdc); }
+                Imaging.FixAlphaIfUnused(straight);
+                return straight.Clone(new Rectangle(0, 0, size, size), PixelFormat.Format32bppPArgb);
+            }
+            finally { straight.Dispose(); }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"window icon failed for {hwnd}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Only the big icon is asked for: a small one scaled up to the tile would be a blur.</summary>
+    private static nint WindowIcon(nint hwnd)
+    {
+        // A hung window must not hold the dock: the question is dropped after a few dozen milliseconds.
+        Win32.SendMessageTimeoutW(hwnd, Win32.WM_GETICON, (nint)Win32.ICON_BIG, 0, Win32.SMTO_ABORTIFHUNG, 60, out nint icon);
+        if (icon != 0) return icon;
+        icon = Win32.GetClassLongPtrW(hwnd, Win32.GCLP_HICON);
+        return icon != 0 ? icon : Win32.GetClassLongPtrW(hwnd, Win32.GCLP_HICONSM);
+    }
 }
