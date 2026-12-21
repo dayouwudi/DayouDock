@@ -26,7 +26,10 @@ function Assert-UserAway {
 
 # The user's dock. Which program it ran is remembered here (or taken from GLASSDOCK_USER_DOCK_EXE when a batch ended it
 # before the tests began), and Restore-UserDock starts it again as the user's own: without anything a test set for its
-# dock. It belongs in the finally block of every test, so that the user finds their dock running whatever came of it.
+# dock, and through the running shell so that it is in no job of whoever runs the test. An AI assistant's shell keeps its
+# commands in a job that is ended when the assistant goes away, and the user's dock must not go away with it
+# (2026-12-21: it did). It belongs in the finally block of every test, so that the user finds their dock running
+# whatever came of it.
 $script:userDockExe = $env:GLASSDOCK_USER_DOCK_EXE
 $running = Get-Process DayouDock -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($running) { $script:userDockExe = $running.Path }
@@ -38,7 +41,7 @@ function Restore-UserDock {
     if (-not $script:userDockExe -or -not (Test-Path $script:userDockExe)) { return }
     $kept = @{ GLASSDOCK_TEST_CONFIG_DIR = $env:GLASSDOCK_TEST_CONFIG_DIR; GLASSDOCK_TEST_HOLD = $env:GLASSDOCK_TEST_HOLD }
     Remove-Item Env:GLASSDOCK_TEST_CONFIG_DIR, Env:GLASSDOCK_TEST_HOLD -ErrorAction SilentlyContinue
-    try { Start-Process -FilePath $script:userDockExe }
+    try { Start-Process -FilePath explorer.exe -ArgumentList ('"' + $script:userDockExe + '"') -WindowStyle Hidden }
     finally {
         $env:GLASSDOCK_TEST_CONFIG_DIR = $kept.GLASSDOCK_TEST_CONFIG_DIR
         if ($kept.GLASSDOCK_TEST_HOLD) { $env:GLASSDOCK_TEST_HOLD = $kept.GLASSDOCK_TEST_HOLD }
