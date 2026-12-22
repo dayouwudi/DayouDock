@@ -244,6 +244,21 @@
 - switch-test 三次点击日志都是 `switch to window …: was minimized True, restored True, request granted False, in front False, input shared True`——对的那个窗口还原了、另一个保持最小化，三步都对；**“在前面”锁屏下验不了**（锁屏窗口占着前台，`SetForegroundWindow` 被拒），用户回来后要再跑一次。
 - 踩到的：`run-all-tests.ps1` 的摘要会把以时间戳开头的行滤掉（全文在 `tools\out\<测试>.txt`），所以 runner 输出里 “--- dock log ---” 那段看着是空的，直接跑才看到——不是测试的毛病。另有一次临时探针忘了先设 `GLASSDOCK_TEST_CONFIG_DIR`，点在用户自己的程序坞上（幸好点在图标上方的空白处），AGENTS 里加了规矩。
 
+### 12 月 22 日（第四天）
+
+**早上：“还有什么问题吗”——查日志查出感应带被任务栏压住的另一半原因**（用户 09:34）
+- 用户昨晚 22:35 起跑的那一版（pid 48084）一直没重启，日志整夜无 WARN / ERROR，私有内存 91 MB、累计 CPU 13 秒。**09:17:50 显示器换了**：外接 2560×1440/150% → 内置 2560×1600/200%（`own desktop: a window for monitor …LGD07DA…`），进程没重启。09:18:12、09:19:23 贴边叫出程序坞正常；09:19:24 点 Teams，09:19:25 任务栏缩回；之后 **09:22:20、09:22:44、09:23:03 三次滑到屏幕最底一行（y=1599，x 在带的范围里）日志只有 `taskbar -> out … strip armed, under the pointer`，没有 `the dock comes out`**——程序坞没出、任务栏出了。这就是昨晚那句“向下滑动触发的是 Windows 的 taskbar”的另一半。
+- 原因：`under the pointer` 只是坐标判断。停着的任务栏在屏幕边留 2 px（rect 0,1598–2560,1694），感应带 8 px 厚（406,1592–2153,1600），最底两行两者重叠，谁在上面谁接到鼠标。任务栏每滑出、缩回一次都会被 explorer 重新置顶；感应带只在程序坞收起那一刻（`Arm()`）置顶一次。任务栏缩回的动画收尾晚于程序坞 0.5 秒后的置顶，从那以后用户滑到最底一行碰到的全是任务栏的缝。09:38 用 `GetWindow(taskbar, 3)` 往上走查 z 序，那一刻带在上面（中间程序坞又收起过一次）；09:46:53 用户在旧版上又碰到底边、任务栏又出来了一次（探针看到）。
+- 踩到的：`WindowFromPoint` **看不到感应带**（逐像素透明的分层窗口，alpha 1；它连任务栏那 2 px 缝也不返回，底边各点返回的都是底下的普通窗口）——不能用来看谁在指针下面，看 z 序只能走 `GetWindow`；PowerShell 里 `FindWindowW('Shell_TrayWnd', $null)` 的 `$null` 会变成空串而找不到，要写 `[NullString]::Value`。
+- 改法（`EdgeStrip.cs`、`RunningApps.cs`、`DockApp.cs`）：`EdgeStrip.StayOnTop()`（带开着时重新置顶）；`RunningApps.Moved`（WinEvent 的 LOCATIONCHANGE / SHOW / HIDE，任务栏虽然不进窗口列表，事件照样来）；`DockApp.OnWindowMoved`：动的是任务栏窗口就把带重新置顶；`WatchTheTaskbar` 每次扫描看到任务栏停着也再置顶一次。没有定时器，只在事件来的时候做一次 `SetWindowPos`。
+- 测试：`edge-test` 加 5c——任务栏出来过一次（5b 的带外 60 px）再缩回之后，走 z 序确认带在上面，再把指针挪到屏幕最底一行（`Bottom - 1`）确认程序坞出来、任务栏仍停着。
+- 核对：编译通过（0 Error），**发布版 09:47 重发（12,640,054 字节），用户的程序坞已重启（pid 50120，ready 2467 ms，dpi 2，SmartHide，15 个图标），启动无 WARN / ERROR**。用户在电脑前，`edge-test` 5c **还没跑**（要等用户离开）；带被任务栏压住这件事在真机上也没等到复现（只读探针 `probe-taskbar-zorder.ps1` 在后台看到 09:56：新版 09:47 起 `edge above taskbar` 一直是真的，09:49:43 任务栏出来又缩回一次之后仍然在上面）。
+
+**接着查出的两件事：退出半途卡住，和日志被重启冲掉**（09:46–09:55）
+- 探针在旧版上看到：**09:46:44 感应带的窗口不见了**（`edge off … edge n/a`，程序坞窗口还在、收着），09:46:48 和 09:46:53 用户两次滑到屏幕最底行（y=1599）只把任务栏叫了出来；进程一直活到 09:47:03 被我结束。感应带只有 `DockApp.Exit()` 会销毁——推断用户 09:46:44 点了托盘的“退出”（想重启一下），退出走到一半某一步抛了异常：窗口过程把异常记下来接着跑，于是留下一个没有托盘图标、没有感应带、程序坞再也不出来的进程；用户再从开始菜单启动，互斥量被它占着，新进程只“叫一下”就退了。哪一步抛的已经查不到：旧日志超过 512 KB，新进程启动时把它删了（`Log.Init` 原来的规矩）。
+- 改法：`Exit()` 每一步单独 try / catch（出错写进日志），程序坞自己的窗口最后一定销毁（它的 Destroyed 才结束消息循环）；`Log.Init` 启动时把上次的 `log.txt` 改名成 `log.previous.txt`（只留一份，不管多大），写到 32 MB 以上也转一次，不再删。
+- 核对：发布版 09:54 重发（12,640,526 字节）。启动后向程序坞发 `WM_CLOSE`：日志最后一行 `exiting`，进程 8 秒内自己结束、没有 ERROR；再启动，`log.previous.txt` 是上一次的（末行 `exiting`），`log.txt` 从头开始。用户的程序坞已重启（pid 45756，ready 1707 ms，无 WARN / ERROR）。没验证的：真正让某一步抛异常的情形没有复现过，只是按代码推的。
+
 ## 决定与取舍
 
 **自己画，不用 WPF / WinForms / WebView。** 为了四个数：空闲 CPU ≈ 0、零 GPU、单进程、单文件约 12 MB。WPF 和 WinUI 走 GPU 合成、内存大；WebView 是另起的浏览器进程。代价是所有东西都得自己画，输入框这种复杂控件用系统现成的（见下）。

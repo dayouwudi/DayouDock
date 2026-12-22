@@ -74,7 +74,7 @@ src/DayouDock/
 tools/                    测试和工具，见下面
 ```
 
-程序的数据都在 `%LOCALAPPDATA%\DayouDock\`：`config.json`、`config.backup.json`、`log.txt`、`icons\`（图标的缓存）。以前待办留下的 `todos.json` 不删，也不再读。
+程序的数据都在 `%LOCALAPPDATA%\DayouDock\`：`config.json`、`config.backup.json`、`log.txt`、`log.previous.txt`（上一次运行到退出为止的日志，启动时留的，查“重启之前出了什么事”看它）、`icons\`（图标的缓存）。以前待办留下的 `todos.json` 不删，也不再读。
 
 ## 构建、发布、运行
 
@@ -108,7 +108,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 |---|---|---|
 | `config-selftest` | 配置的保存、备份、恢复 | 不会：不开窗口 |
 | `headless-test` | 程序坞的基本交互、空闲时的资源占用 | 只发消息，锁屏时也能跑 |
-| `edge-test` | 贴边的感应带：程序坞收起后在、和程序坞一样长、贴着屏幕底边、指针碰得到却看不见（整张图最大 alpha 1）、发消息碰和点都不叫出、真指针贴上去停一下程序坞出来且任务栏不滑出、出来之后带子长到程序坞窗口底下（中间没有指针够不着的空隙）、带的左端（原先一半宽度盖不到的地方）也一样叫出、带外 60 px 的底边不叫出、一直贴着不缩回、从带里走进程序坞不缩回、快速划过不触发、空闲不占 CPU | 叫出程序坞要把指针真的挪过去再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
+| `edge-test` | 贴边的感应带：程序坞收起后在、和程序坞一样长、贴着屏幕底边、指针碰得到却看不见（整张图最大 alpha 1）、发消息碰和点都不叫出、真指针贴上去停一下程序坞出来且任务栏不滑出、出来之后带子长到程序坞窗口底下（中间没有指针够不着的空隙）、带的左端（原先一半宽度盖不到的地方）也一样叫出、带外 60 px 的底边不叫出、任务栏出来过一次再缩回去之后带子仍在它上面且屏幕最底下那一行照样叫出程序坞、一直贴着不缩回、从带里走进程序坞不缩回、快速划过不触发、空闲不占 CPU | 叫出程序坞要把指针真的挪过去再放回（`SetCursorPos`，不算输入，不打扰“用户离开多久”的判断）；锁屏时跳过挪指针的几步 |
 | `more-test` | “更多应用”入口和面板 | 开一个记事本，测完关掉 |
 | `switch-test` | 切换到多窗口的应用：两个窗口一大一小都最小化时点图标出来的是大的、小的那个刚才在前也一样；两个都大时最后在前面的出来（锁屏时只能看“对的那个还原了”，“在前面”要用户回来后再跑） | 开两个字符映射表，测完关掉 |
 | `tie-test` | 启动器（批处理）带起来的窗口归到启动器的图标下：学到（这台机的默认终端是 Windows Terminal，承载批处理的那扇终端窗口也归进去）、再点切换而不是再开一个、菜单里忘掉、忘掉后再点开第二份 | 开一个字符映射表，测完关掉 |
@@ -228,6 +228,7 @@ dclick / drclick:x,y                                                    自己�
 - **发布配置里没有 ICU**（`InvariantGlobalization`），.NET 按区域的排序不可用。中文的拼音顺序靠 Windows 的 `CompareStringEx`：它有 9 个参数，少一个就每次都返回 0（那是出错，不是“相等”）。
 - **程序坞收起来后，鼠标停在屏幕最底边并不在程序坞窗口上**（程序坞为了给任务栏让位，上移了一条），整条底边的感应条又会把任务栏一起叫出来、还得定时看指针位置。所以唤出走贴边的感应带（`Dock/EdgeStrip.cs`，2026-12-21 傍晚定稿，之前半天走过弯路：先是右下角的 d 圆钮，再是默认藏起的角落感应区——用户嫌“多了一个步骤”，改回贴边即出）：它是一个独立的分层窗口，贴着屏幕的底边、在程序坞正下方，长 = 程序坞玻璃底的整个宽度（最少 240 DIP；16:52 用户定下的分法：程序坞的范围内碰到底边只出程序坞，范围之外的底边留给 Windows 任务栏），厚 4 DIP，任务栏自动隐藏时一直压到屏幕最底边（盖住任务栏藏着时留的那条缝），任务栏不隐藏时贴在任务栏上沿（工作区的底边）。整块位图的 alpha 是 1——眼看不见、指针碰得到（alpha 0 的像素指针会穿过去）。指针进来停 120 ms 才叫出程序坞（沿底边快速划过不触发），不用点；指针贴在带里或在程序坞里就一直开着，两者都离开约 0.3 秒后收回。没有常驻定时器，只有进来时那一个 120 ms 的一次性定时器。
 - **感应带和程序坞窗口之间不能留空隙**（2026-12-21 晚，用户：“使用浏览器、Teams 等应用的时候向下滑动鼠标触发的是 Windows 的 taskbar，我们的 dock 没有触发，还不是每次都不触发；有时候 taskbar 还不消失了”）。日志对上了一种情形：底边的带只有 6 px 厚、程序坞窗口的底边在 1368，中间 66 px 是任务栏的地盘，两边都不在——指针从底边往上走向图标，穿过这 66 px 时已经离开了带，0.3 秒后程序坞缩回（17:20:27 叫出、0.52 秒后缩回，中间没有一个 hover 行），用户看到的是程序坞闪一下没了。现在程序坞为指针露着时带子一直长到程序坞窗口的底下（`EdgeStrip.Place` 的 `held`，重叠 1 px），指针从底边走进程序坞不断线；程序坞收回去时带子又变回 4 DIP。还没证实的是任务栏为什么自己出来、出来后为什么有时不回去（要用户回来后的日志）。为此 `DockApp.WatchTheTaskbar` 在每次窗口扫描时看一眼任务栏的位置（`Taskbar.IsOut`：停着时只在屏幕边留 2 px），出来/收回去各写一行 `taskbar -> out/parked; pointer x,y; strip armed/off, under the pointer`——再出这种事，对着日志里 `edge strip: the dock comes out`、`visibility -> hidden` 和这几行的先后看。锁屏期间任务栏停在显示的位置（被锁屏窗口盖着），日志会写 `out`，那不算数。
+- **任务栏每滑出、缩回一次都会被 Windows 重新置顶，感应带却只在程序坞收起那一刻置顶一次**（2026-12-22 早上，用户日志：显示器从外接 2560×1440/150% 换成内置 2560×1600/200%，解锁后点 Teams，任务栏 09:19:25 缩回，之后 09:22:20、09:22:44、09:23:03 三次滑到屏幕最底一行——y=1599，x 在带的范围里——日志只有 `taskbar -> out … strip armed, under the pointer`，没有 `the dock comes out`）。停着的任务栏在屏幕边留 2 px，感应带 8 px 厚，最底两行两者重叠，谁在上面谁接到鼠标；任务栏缩回的动画收尾晚于程序坞 0.5 秒后的置顶，之后用户滑到最底一行碰到的全是任务栏的缝。`under the pointer` 只是坐标判断，看不出谁在上面。现在：任务栏一动（WinEvent 的 LOCATIONCHANGE / SHOW / HIDE，`RunningApps.Moved`）、每次窗口扫描看到它停着时（`WatchTheTaskbar`），都把带重新置顶（`EdgeStrip.StayOnTop`）；`edge-test` 的 5c 测“任务栏出来过一次再缩回之后最底一行照样叫出程序坞”。**`WindowFromPoint` 看不到感应带**（逐像素透明的分层窗口，alpha 1；它连任务栏那 2 px 缝也不返回），看 z 序要用 `GetWindow(taskbar, 3)` 往上走找 edge 窗口；PowerShell 里 `FindWindowW` 的标题参数写 `$null` 会变成空串而找不到，要写 `[NullString]::Value`。
 - **合成的 `WM_MOUSEMOVE` 测不出“指针贴边后叫出程序坞”**：分层窗口每次 `WM_MOUSEMOVE` 都调 `TrackMouseEvent`，指针不在窗口上时 Windows 立刻（几毫秒内）补发一个真的 `WM_MOUSELEAVE`，停留的定时器刚起就被叫停——这是对的，指针确实不在那儿。要叫出程序坞得把指针真的挪过去：`SetCursorPos` 不算输入（不改 `GetLastInputInfo`），不会打扰“用户离开了多久”的判断，锁屏时跳过。
 - **`SetCursorPos` 之后要放回原处**（`GetCursorPos` 先存）。
 - **用 PowerShell 的 `CopyFromScreen` 核对屏幕上的像素，先 `SetProcessDPIAware()`**：不做的话进程按逻辑坐标抓图，抓到的是缩小过的桌面（150% 下小 1.5 倍），角上的东西会找不到。
@@ -238,4 +239,5 @@ dclick / drclick:x,y                                                    自己�
 - **从 AI 助手（DSH）的命令里用 `Start-Process` 启动的程序坞，会随助手一起被结束**（2026-12-21 用户关掉助手，程序坞跟着没了）：助手把自己跑的每条命令都放进一个 Windows Job（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，不许脱离），命令里起的进程都在这个 Job 里，助手退出时 Job 关闭、里面的一切一起结束，程序坞自己没任何毛病。所以从助手里启动用户的程序坞只能用 `tools\start-dock.ps1`（让正在运行的 explorer 替它启动：进程的父链和 Job 都在助手之外）；`Restore-UserDock` 也改成这样。WMI 的 `Win32_Process.Create` 从助手里调用会返回“拒绝访问”（返回值 2），不能用。
 - **从助手的 pwsh 里构建发布**：`bash` 解析到 WSL 的 bash（没有 cygpath，`tools/dn.sh` 跑不起来），`C:\Program Files\dotnet\dotnet.exe` 是另一个宿主（退出码 -2147450725）。直接用 `& "$env:USERPROFILE\.dotnet\dotnet.exe" publish src/DayouDock/DayouDock.csproj -c Release --nologo -v q -o dist`。
 - **`tools\*.sh` 必须是 LF 换行**：旧一点的 Git Bash 读到 CRLF 会出错。仓库里的 `.gitattributes` 已经把它们固定成 LF。
+- **退出必须每一步都能单独失败，程序坞窗口最后一定销毁**（2026-12-22 早上：用户的程序坞 09:46:44 失去感应带和托盘图标却继续活着，用户两次滑到底边只叫出任务栏，再从开始菜单启动也被互斥量挡回；推断是托盘“退出”走到一半某一步抛了异常，窗口过程记下错误继续跑，留下一个叫不出来、也替换不掉的进程）。`Exit()` 里每一步单独 try / catch，`_window.Dispose()` 一定执行——它的 Destroyed 才结束消息循环。查这类事看 `%LOCALAPPDATA%\DayouDock\log.previous.txt`：启动时上次的日志改名留在那里，不再因为超过 512 KB 被删掉。
 - **多窗口的应用，点图标切到哪个窗口不能只看“最后到过前台”**：Teams 的会议小窗（还原后 292×255）在会议里到过一次前台，之后点 Teams 出来的永远是它，主窗口一直在后面（用户以为 Teams 没显示）。`DockApp.WindowsNewestFirst` 先把还原面积不到最大窗口四分之一的窗口降到后面，再按最后到过前台、再按面积排；切换时 `SetForegroundWindow` 常常不被认（只有前台进程能随便改前台），要像 `BringToFront` 那样借自己的输入队列（`AttachThreadInput`）再 `BringWindowToTop`，并把它写进日志。
