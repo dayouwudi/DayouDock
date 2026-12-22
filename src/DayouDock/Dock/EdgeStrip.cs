@@ -100,6 +100,18 @@ internal sealed unsafe class EdgeStrip : IDisposable
         _window.Hide();
     }
 
+    /// <summary>
+    /// Puts the strip back above the taskbar without touching anything else. The taskbar is top-most too, and every
+    /// time it slides in or away it is put on top again (2026-12-22 morning, seen in the log: after the taskbar had
+    /// parked once, three swipes to the edge under the dock each brought the taskbar out and never the dock — the
+    /// pointer at the very last row of the screen had reached the two pixels the parked taskbar leaves there, because
+    /// it lay over the strip). So whenever the taskbar moves or shows, the owner calls this while the strip is armed.
+    /// </summary>
+    public void StayOnTop()
+    {
+        if (_window.Visible) _window.BringToTop();
+    }
+
     /// <summary>Whether the pointer is in the strip now (false while the strip is not there).</summary>
     public bool UnderPointer()
     {

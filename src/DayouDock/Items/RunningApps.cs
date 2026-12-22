@@ -61,6 +61,12 @@ internal sealed class RunningApps : IDisposable
     /// <summary>Raised after a scan when the set of windows, their state, or their position changed.</summary>
     public event Action? Changed;
 
+    /// <summary>
+    /// A top-level window moved, showed, or hid, before any scan: raised for the taskbar too, which the scan leaves
+    /// out. The owner uses it to keep the edge strip above the taskbar each time the taskbar slides in or away.
+    /// </summary>
+    public event Action<nint>? Moved;
+
     public IReadOnlyCollection<AppWindow> Windows => _windows.Values;
     public nint ForegroundWindow { get; private set; }
 
@@ -100,6 +106,7 @@ internal sealed class RunningApps : IDisposable
             ForegroundWindow = hwnd;
             if (_windows.TryGetValue(hwnd, out var active)) active.LastActive = ++_activeStamp;
         }
+        if (evtType is Win32.EVENT_OBJECT_LOCATIONCHANGE or Win32.EVENT_OBJECT_SHOW or Win32.EVENT_OBJECT_HIDE) Moved?.Invoke(hwnd);
         Invalidated?.Invoke(evtType != Win32.EVENT_OBJECT_LOCATIONCHANGE);
     }
 

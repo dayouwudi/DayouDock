@@ -175,6 +175,7 @@ internal sealed class DockApp : IDisposable
         // layout: the dock then appears with its running apps in place instead of stuttering right after it shows.
         _running.Invalidated += ScheduleRescan;
         _running.Scanned += OnScanned;
+        _running.Moved += OnWindowMoved;
         _running.Start();
         Thread firstScan = _running.StartBackgroundScan();
 
@@ -912,6 +913,7 @@ internal sealed class DockApp : IDisposable
     }
 
     private bool? _taskbarOut;
+    private nint _taskbar;      // the taskbar's window, looked up again on every scan: a change of monitor can give it another one
 
     /// <summary>
     /// Notes in the log each time the Windows taskbar goes from parked to out or back, and where the pointer is at
@@ -921,13 +923,28 @@ internal sealed class DockApp : IDisposable
     /// </summary>
     private void WatchTheTaskbar()
     {
+        _taskbar = Win32.FindWindowW("Shell_TrayWnd", null);
         bool? now = Taskbar.IsOut(_monitorArea);
+        // Each time the taskbar is parked, the strip goes above it again: Windows may have put the taskbar on top at
+        // any time since the last look (it does so more than once while it slides away), and the parked taskbar's two
+        // pixels are exactly where a pointer at the edge of the screen lands.
+        if (now == false) _edge?.StayOnTop();
         if (now == _taskbarOut) return;
         _taskbarOut = now;
         Win32.GetCursorPos(out POINT p);
         bool onTheEdge = PointerOnTheEdge();
         string strip = _edge is null ? "none" : _edge.Visible ? "armed" : "off";
         Log.Info($"taskbar -> {(now == null ? "missing" : now.Value ? "out" : "parked")}; pointer {p.X},{p.Y}; strip {strip}{(onTheEdge ? ", under the pointer" : "")}");
+    }
+
+    /// <summary>
+    /// The taskbar slid in or away: Windows puts it on top again each time, and it would then lie over the strip's
+    /// last rows — the ones a pointer at the very edge of the screen reaches — so the strip goes back above it at once.
+    /// Other windows' moves are of no interest here (the scans follow them).
+    /// </summary>
+    private void OnWindowMoved(nint hwnd)
+    {
+        if (hwnd == _taskbar) _edge?.StayOnTop();
     }
 
     private void UpdateVisibility()
@@ -2581,16 +2598,26 @@ internal sealed class DockApp : IDisposable
         if (_exitRequested) return;
         _exitRequested = true;
         Log.Info("exiting");
-        Win32.DeregisterShellHookWindow(_window.Handle);
-        _tray?.Dispose();
-        _tray = null;
-        _running.Dispose();
-        _pump.Dispose();
-        _picker?.Dispose();
-        _edge?.Dispose();
-        _widgets.Dispose();
-        _desktop.Dispose();   // the Windows desktop is showing again from here on
-        _window.Dispose();
+        // Every step on its own, and the dock's own window last and in any case. A step that throws must not leave
+        // the process alive without its tray icon and its edge strip (2026-12-22 morning: a dock lost its strip and
+        // kept running with no way to call it in and no way to start a second one; the log that would have said
+        // which step threw was deleted by the restart).
+        foreach (Action step in new Action[]
+        {
+            () => Win32.DeregisterShellHookWindow(_window.Handle),
+            () => { _tray?.Dispose(); _tray = null; },
+            () => _running.Dispose(),
+            () => _pump.Dispose(),
+            () => _picker?.Dispose(),
+            () => _edge?.Dispose(),
+            () => _widgets.Dispose(),
+            () => _desktop.Dispose(),   // the Windows desktop is showing again from here on
+        })
+        {
+            try { step(); }
+            catch (Exception ex) { Log.Error(ex); }
+        }
+        _window.Dispose();   // its Destroyed is what ends the message loop
     }
 
     // ---------------------------------------------------------------- diagnostics
