@@ -54,14 +54,18 @@ internal static class Taskbar
         return Win32.TaskbarEdge() is 0 or 2 ? rect.Width : rect.Height;
     }
 
+    /// <summary>Pixels a parked taskbar may still show: it leaves two at the edge, and a little slack for the end of its slide.</summary>
+    private const int ParkedSliver = 4;
+
     /// <summary>
-    /// Whether the taskbar is out (its window on the screen) or parked (a taskbar that hides itself leaves two pixels
-    /// at the edge of the screen, the rest hanging beyond it). Null when there is no taskbar.
+    /// Whether the taskbar is showing (its window anywhere but its parked position: out, or on its way out or in) or
+    /// parked (a taskbar that hides itself leaves two pixels at the edge of the screen, the rest hanging beyond it).
+    /// Null when there is no taskbar.
     /// </summary>
-    public static bool? IsOut(Rectangle screen)
+    public static bool? IsShowing(Rectangle screen)
     {
         nint tray = Win32.FindWindowW("Shell_TrayWnd", null);
         if (tray == 0 || !Win32.GetWindowRect(tray, out RECT rect)) return null;
-        return rect.Top < screen.Bottom - rect.Height / 2;
+        return rect.Top < screen.Bottom - ParkedSliver;
     }
 }

@@ -672,7 +672,9 @@ internal sealed class DockApp : IDisposable
     /// own as well (no window over it): then there is nothing to call in, and the strip only shields the edge under the
     /// dock — the dock's stretch of the bottom edge belongs to the dock whether it is in or out, and only the ends of
     /// the edge bring the taskbar out (2026-12-22 morning: with the dock out on its own desktop the user swiped down
-    /// under the dock and got the taskbar, twice in the log). Only the mode that keeps the dock up leaves the edge clear.
+    /// under the dock and got the taskbar, twice in the log). Only the mode that keeps the dock up leaves the edge clear,
+    /// and the taskbar itself does too while it is showing: then the edge strip has stepped aside (see
+    /// <see cref="FollowTheTaskbar"/>).
     /// </summary>
     private void UpdateEdgeStrip()
     {
@@ -685,7 +687,7 @@ internal sealed class DockApp : IDisposable
         var plate = Rectangle.Round(_g.Plate);
         plate.Offset(_g.Window.Location);
         _edge.Place(plate, _g.Window, _workArea, _monitorArea, _config.Edge, Taskbar.AutoHides(), _peeking);
-        bool wanted = _config.ShowMode != ShowMode.Always;
+        bool wanted = _config.ShowMode != ShowMode.Always && _taskbarOut != true;
         if (wanted) _edge.Arm(); else _edge.Disarm();
     }
 
@@ -919,7 +921,7 @@ internal sealed class DockApp : IDisposable
         UpdateVisibility();
     }
 
-    private bool? _taskbarOut;
+    private bool? _taskbarOut;   // null: no taskbar that hides itself, or none seen yet; false: parked; true: showing (see FollowTheTaskbar)
     private bool _stripGoneLogged;   // the "edge strip: gone" warning is written once per occurrence, see WatchTheTaskbar
     private nint _taskbar;      // the taskbar's window, looked up again on every scan: a change of monitor can give it another one
 
@@ -932,16 +934,13 @@ internal sealed class DockApp : IDisposable
     private void WatchTheTaskbar()
     {
         _taskbar = Win32.FindWindowW("Shell_TrayWnd", null);
-        bool? now = Taskbar.IsOut(_monitorArea);
-        // Each time the taskbar is parked, the strip goes above it again: Windows may have put the taskbar on top at
-        // any time since the last look (it does so more than once while it slides away), and the parked taskbar's two
-        // pixels are exactly where a pointer at the edge of the screen lands.
-        if (now == false) _edge?.StayOnTop();
-        // The strip must be up whenever the dock is in (every mode but the one that keeps the dock up). On 2026-12-22
-        // at 09:46 the user's dock sat in for nineteen seconds with no strip to call it out — nothing in the code
-        // makes that state, and the log that would have told went with the restart. Should it happen again the strip
-        // is put back here, and it is said once per occurrence.
-        bool stripGone = _edge is not null && _config.ShowMode != ShowMode.Always && !_edge.ReallyVisible;
+        FollowTheTaskbar();
+        // The strip must be up whenever the dock is in (every mode but the one that keeps the dock up) — unless the
+        // taskbar is showing, when the strip is away on purpose. On 2026-12-22 at 09:46 the user's dock sat in for
+        // nineteen seconds with no strip to call it out — nothing in the code makes that state, and the log that
+        // would have told went with the restart. Should it happen again the strip is put back here, and it is said
+        // once per occurrence.
+        bool stripGone = _edge is not null && _config.ShowMode != ShowMode.Always && _taskbarOut != true && !_edge.ReallyVisible;
         if (stripGone)
         {
             if (!_stripGoneLogged)
@@ -952,22 +951,50 @@ internal sealed class DockApp : IDisposable
             UpdateEdgeStrip();
         }
         else _stripGoneLogged = false;
-        if (now == _taskbarOut) return;
-        _taskbarOut = now;
-        Win32.GetCursorPos(out POINT p);
-        bool onTheEdge = PointerOnTheEdge();
-        string strip = _edge is null ? "none" : _edge.Visible ? "armed" : "off";
-        Log.Info($"taskbar -> {(now == null ? "missing" : now.Value ? "out" : "parked")}; pointer {p.X},{p.Y}; strip {strip}{(onTheEdge ? ", under the pointer" : "")}");
     }
 
     /// <summary>
-    /// The taskbar slid in or away: Windows puts it on top again each time, and it would then lie over the strip's
-    /// last rows — the ones a pointer at the very edge of the screen reaches — so the strip goes back above it at once.
-    /// Other windows' moves are of no interest here (the scans follow them).
+    /// Follows the taskbar between its two states. Parked: the strip goes above it again, for Windows puts the taskbar
+    /// on top every time it moves, and the parked taskbar's two pixels are exactly where a pointer at the edge of the
+    /// screen lands (2026-12-22 morning, seen in the log). Showing — out, or on its way out: the strip steps aside at
+    /// once and stays away until the taskbar is parked again; a dock that is out only for the pointer goes back in
+    /// with it. On 2026-12-22 the user called the taskbar out from the left end of the edge, moved right along the
+    /// edge towards a button in the middle of it, and came onto the strip, which lies over the taskbar's bottom rows:
+    /// the dock came out over the taskbar and the middle of the taskbar could not be clicked. The user's rule: having
+    /// asked for the taskbar, they get the taskbar. Only a taskbar that hides itself is followed this way — one that
+    /// stays in sight never parks, and the strip lies along its top as before.
+    /// </summary>
+    private void FollowTheTaskbar()
+    {
+        bool? now = Taskbar.AutoHides() ? Taskbar.IsShowing(_monitorArea) : null;
+        if (now != _taskbarOut)
+        {
+            _taskbarOut = now;
+            if (now == true)
+            {
+                _edge?.Disarm();
+                if (_peeking)
+                {
+                    _peeking = false;
+                    UpdateVisibility();
+                }
+            }
+            else UpdateEdgeStrip();
+            Win32.GetCursorPos(out POINT p);
+            bool onTheEdge = PointerOnTheEdge();
+            string strip = _edge is null ? "none" : _edge.Visible ? "armed" : "off";
+            Log.Info($"taskbar -> {(now == null ? "missing" : now.Value ? "out" : "parked")}; pointer {p.X},{p.Y}; strip {(now == true ? "aside" : strip)}{(onTheEdge ? ", under the pointer" : "")}");
+        }
+        if (now != true) _edge?.StayOnTop();
+    }
+
+    /// <summary>
+    /// The taskbar slid in or away (every step of the slide arrives here): the strip follows it, see
+    /// <see cref="FollowTheTaskbar"/>. Other windows' moves are of no interest here (the scans follow them).
     /// </summary>
     private void OnWindowMoved(nint hwnd)
     {
-        if (hwnd == _taskbar) _edge?.StayOnTop();
+        if (hwnd == _taskbar) FollowTheTaskbar();
     }
 
     private void UpdateVisibility()
