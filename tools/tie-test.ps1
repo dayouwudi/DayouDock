@@ -100,7 +100,7 @@ try {
 
     # 3. The menu of the launcher: its last line forgets the tie; the window then stands among the running apps and
     #    a click on the launcher starts a second copy. Lines: switch to, open a new window, close window, [switch to
-    #    window… when the launcher has more than one window: where Windows Terminal is the default terminal its window
+    #    window... when the launcher has more than one window: where Windows Terminal is the default terminal its window
     #    hosting the batch counts too], separator, remove, move to "more apps", forget. A menu opened by the right mouse
     #    button starts with no highlighted line and only takes DOWN keys from a posted message (END, UP from nothing:
     #    ignored), so the count of down keys follows the lines: 6, or 7 when a second program was tied as well.

@@ -4,7 +4,9 @@
 # pointer rests there; a pass along the edge is gone before the dwell is over and brings nothing out; the taskbar
 # does not slide out under it, and the edge beyond the strip's ends is left to the taskbar; once the taskbar has been
 # out and parks again, the strip is above it still and the very last row of the screen under the dock still brings the
-# dock out; once the pointer leaves the strip and the dock, the dock goes back; and the strip
+# dock out; once the pointer leaves the strip and the dock, the dock goes back; when the taskbar is called on
+# purpose at the end of the edge, the strip steps aside for as long as it is out (a pointer walking along the edge
+# to the taskbar brings nothing out over it) and is back above it once it parks; and the strip
 # costs nothing while idle. A touch or a click as a message does nothing: the pointer is not really there. Bringing
 # the dock out needs the real pointer, so that step moves it with SetCursorPos (which is not input: the check that
 # the user is away is not disturbed) and is skipped while the screen is locked. The dock runs with a configuration of
@@ -205,7 +207,7 @@ try {
         Assert-UserStillAway 'ends'
 
         # 5c. The taskbar has been out once and parks again: Windows puts it on top each time it moves, and it would
-        #     then lie over the strip's last rows — the rows a pointer at the very edge of the screen reaches. The
+        #     then lie over the strip's last rows, the rows a pointer at the very edge of the screen reaches. The
         #     strip must be above it again, and a swipe to the very last row under the dock must bring the dock out,
         #     not the taskbar (2026-12-22 morning: three swipes, three times the taskbar, never the dock).
         $sw.Restart()
@@ -225,6 +227,42 @@ try {
         Start-Sleep -Milliseconds 1500
         "   back, 1.5 s later: $(Get-Visibility)   (expected hidden)"
         Assert-UserStillAway 'after the taskbar'
+
+        # 9. The taskbar comes out on purpose, at the end of the edge: the strip steps aside while it is out, so
+        #    that a pointer walking along the edge towards the taskbar never brings the dock out over it
+        #    (2026-12-22: the user called the taskbar, the dock came out too and he could not click the taskbar);
+        #    once the taskbar parks again the strip is back and above it, and the last row brings the dock out.
+        $aside0 = @(Select-String -Path $log -Pattern 'taskbar -> out; .*strip aside').Count
+        $armed0 = @(Select-String -Path $log -Pattern 'taskbar -> parked; .*strip armed').Count
+        $summons0 = Get-SummonsCount
+        [void][EdgeNative]::SetCursorPos($beyond, $sc.Bottom - 1)
+        $sw.Restart(); $out9 = $false
+        while ($sw.ElapsedMilliseconds -lt 4000) { $tb = Get-TaskbarRect; if ($tb.Top -lt ($sc.Bottom - 4)) { $out9 = $true; break }; Start-Sleep -Milliseconds 100 }
+        Start-Sleep -Milliseconds 400
+        $tb = Get-TaskbarRect
+        "pointer at the end of the edge, the taskbar out: $out9 (after $($sw.ElapsedMilliseconds) ms; its top $($tb.Top), the screen's bottom $($sc.Bottom)); the strip visible $([EdgeNative]::IsWindowVisible($h)); $(Get-Visibility)   (expected True; its top well above the bottom; visible False: the strip stepped aside; hidden)"
+        [void][EdgeNative]::SetCursorPos($stripMid, $sc.Bottom - 1)
+        Start-Sleep -Milliseconds 700
+        "   the pointer walks along the edge to the taskbar under the dock, 0.7 s later: $(Get-Visibility); summons: $((Get-SummonsCount) - $summons0); the taskbar $($tb.Top),$($tb.Bottom) now $((Get-TaskbarRect).Top)   (expected hidden; 0: the dock leaves the taskbar to the user while it is out)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        $sw.Restart(); $parked9 = $false
+        while ($sw.ElapsedMilliseconds -lt 6000) { $tb = Get-TaskbarRect; if ($tb.Top -ge ($sc.Bottom - 4)) { $parked9 = $true; break }; Start-Sleep -Milliseconds 200 }
+        Start-Sleep -Milliseconds 300
+        $aside = @(Select-String -Path $log -Pattern 'taskbar -> out; .*strip aside').Count - $aside0
+        $armed = @(Select-String -Path $log -Pattern 'taskbar -> parked; .*strip armed').Count - $armed0
+        "the taskbar parked again: $parked9; the strip back and visible $([EdgeNative]::IsWindowVisible($h)); log lines since: aside $aside, armed $armed   (expected True; True; 1 and 1)"
+        $above9 = $false; $z = [EdgeNative]::GetWindow(([EdgeNative]::FindWindowW('Shell_TrayWnd', $null)), 3); $i = 0
+        while ($z -ne [IntPtr]::Zero -and $i -lt 60) { if ($z -eq $h) { $above9 = $true; break }; $z = [EdgeNative]::GetWindow($z, 3); $i++ }
+        "   the strip is above the parked taskbar: $above9   (expected True)"
+        $summons0 = Get-SummonsCount
+        [void][EdgeNative]::SetCursorPos($stripMid, $sc.Bottom - 1)
+        $sw.Restart()
+        $out9c = Wait-Log 'visibility -> shown' 3000
+        "pointer on the very last row under the dock once more: the dock came out: $out9c, after $($sw.ElapsedMilliseconds) ms; summons: $((Get-SummonsCount) - $summons0)   (expected True within a few hundred ms; 1)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 1500
+        "   back, 1.5 s later: $(Get-Visibility)   (expected hidden)"
+        Assert-UserStillAway 'the taskbar called on purpose'
     }
 
     # 6. A pass along the edge: the pointer in the strip and gone before the dwell is over brings nothing out.
@@ -259,8 +297,28 @@ try {
     "smart hiding: started $ready8 after $($sw.ElapsedMilliseconds) ms; $(Get-Visibility); the strip found $($h8 -ne [IntPtr]::Zero), visible $([EdgeNative]::IsWindowVisible($h8))   (expected True; shown or hidden, as windows stand; found and visible True: the dock's stretch of the edge is the dock's whether it is in or out)"
     "   the bottom edge under the dock reaches the strip: $(Point-IsOnTheStrip $stripMid ($sc.Bottom - 1))   (expected True: the seam the parked taskbar leaves is covered)"
     "   the taskbar $($tb0.Top),$($tb0.Bottom) at the start, $(Get-TaskbarRect | ForEach-Object { $_.Top }) now   (expected parked as before)"
-    "--- the dock's log: edge strip, visibility, warnings ---"
-    Select-String -Path $log -Pattern 'edge strip:|visibility|WARN|ERROR' | ForEach-Object { $_.Line }
+    if (-not $locked) {
+        # 8b. On the dock's own desktop the user calls the taskbar at the end of the edge: the strip steps aside, the
+        #     dock stays out (nothing covers the desktop), and the edge under the dock is the taskbar's until it parks.
+        $r8 = Get-Rect $h8; $stripMid8 = [int](($r8.Left + $r8.Right) / 2); $beyond8 = $r8.Left - 60
+        $summons0 = Get-SummonsCount
+        [void][EdgeNative]::SetCursorPos($beyond8, $sc.Bottom - 1)
+        $sw.Restart(); $out8 = $false
+        while ($sw.ElapsedMilliseconds -lt 4000) { $tb = Get-TaskbarRect; if ($tb.Top -lt ($sc.Bottom - 4)) { $out8 = $true; break }; Start-Sleep -Milliseconds 100 }
+        Start-Sleep -Milliseconds 400
+        "on the dock's desktop, pointer at the end of the edge, the taskbar out: $out8 (after $($sw.ElapsedMilliseconds) ms; its top $($tb.Top)); the strip visible $([EdgeNative]::IsWindowVisible($h8)); $(Get-Visibility)   (expected True; well above the bottom; visible False: aside; shown still: the desktop is in front)"
+        [void][EdgeNative]::SetCursorPos($stripMid8, $sc.Bottom - 1)
+        Start-Sleep -Milliseconds 700
+        "   the pointer walks along the edge to under the dock, 0.7 s later: $(Get-Visibility); summons: $((Get-SummonsCount) - $summons0)   (expected shown as before; 0)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        $sw.Restart(); $parked8 = $false
+        while ($sw.ElapsedMilliseconds -lt 6000) { $tb = Get-TaskbarRect; if ($tb.Top -ge ($sc.Bottom - 4)) { $parked8 = $true; break }; Start-Sleep -Milliseconds 200 }
+        Start-Sleep -Milliseconds 300
+        "the taskbar parked again: $parked8; the strip back and visible $([EdgeNative]::IsWindowVisible($h8))   (expected True; True)"
+        Assert-UserStillAway 'the taskbar called on the desktop'
+    }
+    "--- the dock's log: edge strip, visibility, taskbar, warnings ---"
+    Select-String -Path $log -Pattern 'edge strip:|visibility|taskbar ->|WARN|ERROR' | ForEach-Object { $_.Line }
 }
 finally {
     [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
