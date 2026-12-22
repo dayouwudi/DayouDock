@@ -83,15 +83,27 @@ internal sealed unsafe class EdgeStrip : IDisposable
         _placed = true;
     }
 
-    /// <summary>The dock is in (or out for the pointer): the strip feels the pointer.</summary>
+    /// <summary>
+    /// The dock is in (or out for the pointer): the strip feels the pointer. The real window state decides whether
+    /// it is already up, not the flag: on 2026-12-22 at 09:46 the user's dock sat in for nineteen seconds with no
+    /// strip over the edge (the cause was never found — the log went with the restart), and with the flag alone
+    /// there would have been no way back.
+    /// </summary>
     public void Arm()
     {
         // Already feeling the pointer: its messages keep it in step with it.
-        if (_window.Visible) return;
+        if (Win32.IsWindowVisible(_window.Handle))
+        {
+            _window.Visible = true;
+            return;
+        }
         StopWaiting();
         _window.BringToTop();
         _window.Show();
     }
+
+    /// <summary>Whether the strip's window is really shown (the flag can be wrong; see <see cref="Arm"/>).</summary>
+    public bool ReallyVisible => Win32.IsWindowVisible(_window.Handle);
 
     /// <summary>Nothing is asked of the strip, and it is not there (the pointer goes through to what lies below).</summary>
     public void Disarm()

@@ -668,8 +668,11 @@ internal sealed class DockApp : IDisposable
     /// <summary>
     /// Keeps the edge strip in step with the dock. The strip is there whenever the dock is in (a window covers it, or the
     /// mode is edge hiding) and while it is out for the pointer: then the pointer may rest on the edge under the dock
-    /// without bringing the taskbar out, and the dock does not go back under it. With the dock out on its own (no window
-    /// over it) there is nothing to call in, and the edge stays clear.
+    /// without bringing the taskbar out, and the dock does not go back under it. It is there with the dock out on its
+    /// own as well (no window over it): then there is nothing to call in, and the strip only shields the edge under the
+    /// dock — the dock's stretch of the bottom edge belongs to the dock whether it is in or out, and only the ends of
+    /// the edge bring the taskbar out (2026-12-22 morning: with the dock out on its own desktop the user swiped down
+    /// under the dock and got the taskbar, twice in the log). Only the mode that keeps the dock up leaves the edge clear.
     /// </summary>
     private void UpdateEdgeStrip()
     {
@@ -682,14 +685,18 @@ internal sealed class DockApp : IDisposable
         var plate = Rectangle.Round(_g.Plate);
         plate.Offset(_g.Window.Location);
         _edge.Place(plate, _g.Window, _workArea, _monitorArea, _config.Edge, Taskbar.AutoHides(), _peeking);
-        bool wanted = _config.ShowMode != ShowMode.Always && (_slideTarget > 0.5f || _peeking);
+        bool wanted = _config.ShowMode != ShowMode.Always;
         if (wanted) _edge.Arm(); else _edge.Disarm();
     }
 
-    /// <summary>The pointer has rested on the edge strip: the dock comes out, and keeps out long enough to be reached.</summary>
+    /// <summary>
+    /// The pointer has rested on the edge strip: the dock comes out if it was in, and keeps out long enough to be
+    /// reached. With the dock already out on its own the strip is only the shield over the taskbar's seam, and nothing
+    /// moves; the line is written only when the dock really comes out.
+    /// </summary>
     private void OnEdgeSummoned()
     {
-        if (!_peeking) Log.Info("edge strip: the dock comes out");
+        if (_slideTarget > 0.5f) Log.Info("edge strip: the dock comes out");
         _peeking = true;
         UpdateVisibility();
         ArmPeekTimer(ShowHoldMs);
@@ -913,6 +920,7 @@ internal sealed class DockApp : IDisposable
     }
 
     private bool? _taskbarOut;
+    private bool _stripGoneLogged;   // the "edge strip: gone" warning is written once per occurrence, see WatchTheTaskbar
     private nint _taskbar;      // the taskbar's window, looked up again on every scan: a change of monitor can give it another one
 
     /// <summary>
@@ -929,6 +937,21 @@ internal sealed class DockApp : IDisposable
         // any time since the last look (it does so more than once while it slides away), and the parked taskbar's two
         // pixels are exactly where a pointer at the edge of the screen lands.
         if (now == false) _edge?.StayOnTop();
+        // The strip must be up whenever the dock is in (every mode but the one that keeps the dock up). On 2026-12-22
+        // at 09:46 the user's dock sat in for nineteen seconds with no strip to call it out — nothing in the code
+        // makes that state, and the log that would have told went with the restart. Should it happen again the strip
+        // is put back here, and it is said once per occurrence.
+        bool stripGone = _edge is not null && _config.ShowMode != ShowMode.Always && !_edge.ReallyVisible;
+        if (stripGone)
+        {
+            if (!_stripGoneLogged)
+            {
+                Log.Warn($"edge strip: gone while the dock {(_slideTarget > 0.5f ? "is in" : "is out")}; put back");
+                _stripGoneLogged = true;
+            }
+            UpdateEdgeStrip();
+        }
+        else _stripGoneLogged = false;
         if (now == _taskbarOut) return;
         _taskbarOut = now;
         Win32.GetCursorPos(out POINT p);

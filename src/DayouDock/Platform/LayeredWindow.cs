@@ -37,7 +37,12 @@ internal sealed unsafe class LayeredWindow : IDisposable
     public int Height { get; private set; }
     public int Stride => Width * 4;
     public Rectangle Bounds { get; private set; }
-    public bool Visible { get; private set; }
+    /// <summary>
+    /// Whether this window is shown, as far as it knows: set by <see cref="Show"/> and <see cref="Hide"/>. It is a
+    /// flag, not a query — an owner that has reason to doubt it compares it with <see cref="Win32.IsWindowVisible"/>
+    /// (the edge strip does, see <c>EdgeStrip.Arm</c>).
+    /// </summary>
+    public bool Visible { get; internal set; }
     public byte* Bits => _bits;
     public float DpiScale => Handle == 0 ? 1f : Win32.GetDpiForWindow(Handle) / 96f;
 
