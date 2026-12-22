@@ -36,6 +36,21 @@ public static class EdgeNative {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder name, int size);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [StructLayout(LayoutKind.Sequential)] public struct EdgeFlash { public uint cbSize; public IntPtr hwnd; public uint flags, count, timeout; }
+    [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref EdgeFlash info);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateWindowExW(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandleW(string name);
+    // A minimized window with a taskbar button, made to flash the way a background application does (FLASHW_ALL | FLASHW_TIMERNOFG): the auto-hidden taskbar comes out for it.
+    public static IntPtr MakeFlashing() {
+        IntPtr h = CreateWindowExW(0x40000 | 0x8000000, "STATIC", "edge test flash", 0xCF0000, 1200, 200, 200, 100, IntPtr.Zero, IntPtr.Zero, GetModuleHandleW(null), IntPtr.Zero);
+        ShowWindow(h, 7);
+        EdgeFlash f = new EdgeFlash(); f.cbSize = (uint)Marshal.SizeOf(typeof(EdgeFlash)); f.hwnd = h; f.flags = 15; f.count = 0; f.timeout = 0;
+        FlashWindowEx(ref f);
+        return h;
+    }
 }
 '@
 Add-Type -AssemblyName System.Windows.Forms
@@ -317,8 +332,31 @@ try {
         "the taskbar parked again: $parked8; the strip back and visible $([EdgeNative]::IsWindowVisible($h8))   (expected True; True)"
         Assert-UserStillAway 'the taskbar called on the desktop'
     }
+    if (-not $locked) {
+        # 9. A background application flashes its button and brings the taskbar out (2026-12-22: Teams and WeChat did it,
+        #    and the taskbar stayed out until the user switched to the application). After a grace period the dock stops
+        #    the flashing and hides and shows the windows for a moment, and the taskbar goes back by itself.
+        [void][EdgeNative]::SetCursorPos([int](($sc.Left + $sc.Right) / 2), [int](($sc.Top + $sc.Bottom) / 2))
+        $flash = [EdgeNative]::MakeFlashing()
+        $sw.Restart(); $out9 = $false
+        while ($sw.ElapsedMilliseconds -lt 4000) { $tb = Get-TaskbarRect; if ($tb.Top -lt ($sc.Bottom - 4)) { $out9 = $true; break }; Start-Sleep -Milliseconds 100 }
+        "a flashing button brings the taskbar out: $out9 (after $($sw.ElapsedMilliseconds) ms; its top $($tb.Top))   (expected True)"
+        $sw.Restart(); $parked9 = $false
+        while ($sw.ElapsedMilliseconds -lt 9000) { $tb = Get-TaskbarRect; if ($out9 -and $tb.Top -ge ($sc.Bottom - 4)) { $parked9 = $true; break }; Start-Sleep -Milliseconds 200 }
+        Start-Sleep -Milliseconds 600
+        "   the dock sends it back: $parked9 (after $($sw.ElapsedMilliseconds) ms; its top $(Get-TaskbarRect | ForEach-Object { $_.Top }))   (expected True, 3 to 6 s)"
+        $stopped = @(Select-String -Path $log -Pattern 'told \d+ windows to stop flashing, hid \d+').Count
+        $shown = @(Select-String -Path $log -Pattern 'showed \d+ windows again').Count
+        "   the log: $stopped x 'told ... to stop flashing, hid ...', $shown x 'showed ... again'   (expected 1 and 1)"
+        if ($flash -ne [IntPtr]::Zero) {
+            "   the flashing window afterwards: visible $([EdgeNative]::IsWindowVisible($flash)), still minimized $([EdgeNative]::IsIconic($flash))   (expected True and True)"
+            [void][EdgeNative]::DestroyWindow($flash)
+        }
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Assert-UserStillAway 'a flashing button'
+    }
     "--- the dock's log: edge strip, visibility, taskbar, warnings ---"
-    Select-String -Path $log -Pattern 'edge strip:|visibility|taskbar ->|WARN|ERROR' | ForEach-Object { $_.Line }
+    Select-String -Path $log -Pattern 'edge strip:|visibility|taskbar ->|stop flashing|showed|WARN|ERROR' | ForEach-Object { $_.Line }
 }
 finally {
     [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
