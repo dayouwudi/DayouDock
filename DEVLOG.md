@@ -266,7 +266,14 @@
 - 顺手补的自愈：`EdgeStrip.Arm` 改看真实的 `IsWindowVisible`（原来只看托管标志，标志说“开着”就不再 Show）；`WatchTheTaskbar` 每次扫描看一眼，非“总是显示”而带的窗口不可见就写一行 WARN `edge strip: gone while the dock is in/out; put back` 并重新放回去（09:46 那种状态再出现就不会持续 19 秒，而且日志会留下）。`LayeredWindow.Visible` 的 setter 改成 internal，`EdgeStrip.ReallyVisible` 新增。
 - 测试：`edge-test` 加第 8 步——换成 SmartHide 配置重启，不管程序坞露着还是被窗口盖着，带的窗口都在；程序坞正下方屏幕最底一行碰到的是带（盖住任务栏的缝）。用户在电脑前，**还没跑**。
 - 核对：编译 0 Error；发布版 10:12 重发（12,640,732 字节）；用户的程序坞已重启（pid 45728，ready 6751 ms——刚发布完第一次启动慢，私有内存刚起来 108 MB，200% 缩放、4K 壁纸），`--esnapshot` 看到带 `{X=110,Y=1592,Width=2339,Height=8}`、visible True，程序坞窗口此时被窗口盖着。**程序坞自己露着时的那一步只按代码推，真机上没等到**（用户在电脑前，窗口一直盖着它）。
-- 通知角标：Windows 没有“哪个应用有未读通知”的公开接口，要做只能走 UI Automation 读任务栏按钮上的角标——是个新功能，先问用户要不要做。
+- 通知角标：Windows 没有“哪个应用有未读通知”的公开接口，要做只能走 UI Automation 读任务栏按钮上的角标——是个新功能，先问用户要不要做。**10:27–10:40 试了一下，走不通，用户也取消了**（桌面宠物有同样的功能）：任务栏按钮的角标确实在无障碍树里（`Taskbar.TaskListButtonAutomationPeer` 的 HelpText：Teams `6 items, status Busy`、Qoder `0 Unread Notifications`、微信只有 `Attention requested`），但**任务栏自动隐藏之后整块内容从无障碍树里拿掉了**（任务栏出来时 42 个元素，收回去只剩 3 个托盘容器），程序坞整天藏着任务栏，角标只在它滑出来那一会儿读得到。临时探针已删，仓库里没留东西。
+
+**用户主动叫出任务栏时，感应带必须让开**（10:43–10:52）
+- 用户：“当我主动想要触发windows的taskbar的时候 就不应该显示dock taskbar了吧……我通过两边区域底部触发windows taskbar的时候 dock taskbar也会显示 然后呢 有时候 我就没办法去点击taskbar了”。
+- 链条（按代码推的，日志里没有直接的痕迹）：用户在两端叫出任务栏 → 任务栏滑出产生 WinEvent LOCATIONCHANGE → 早上为“最底一行”加的 `OnWindowMoved` 把感应带重新置顶 → 带（屏幕底边 6 px）压在刚出来的任务栏之上 → 用户沿着底边往中间走时碰到带 → 120 ms 后程序坞出来，带又长到程序坞底下，把任务栏中间盖住 → 任务栏点不了。早上那条修的是“任务栏停回去之后带要在上面”，没考虑任务栏**出来的时候**。
+- 改法（`Taskbar.cs`、`DockApp.cs`）：`Taskbar.IsShowing(screen)` 替换 `IsOut`——顶边离屏幕底边超过 4 px 就算出来（停着时只留 2 px，滑动中算出来）；`DockApp.FollowTheTaskbar`：任务栏自动隐藏且它出来了，带就 `Disarm`（藏起来、停掉停留计时），程序坞若只是为指针露着就收回去（桌面在前时照旧露着）；任务栏停回去，带再 `Arm` 并置顶。任务栏一动（`OnWindowMoved`）和每次窗口扫描都看一眼，状态变了才写一行 `taskbar -> out/parked; pointer x,y; strip aside/armed`。任务栏不自动隐藏时照旧。
+- 测试：`edge-test` 加第 9 步（两端叫出任务栏 → 带不可见、程序坞收着；沿底边走到任务栏上不叫出程序坞；停回去 → 带回来、可见、在它上面；最底一行再次叫出程序坞）和 8b（SmartHide、桌面上叫出任务栏时程序坞照旧露着、停回去带回来）。顺手把 5c 注释和一个 tie-test 注释里的非 ASCII 字符（“—”“…”）换掉——PowerShell 5.1 把不带 BOM 的 UTF-8 当 GBK 读，那种字符可能把下一行吞进注释。**用户在电脑前，还没跑。**
+- 核对：编译 0 Error；发布版 10:48 重发（12,640,863 字节）；用户的程序坞已重启（pid 46768）。真机日志对上了：10:48:54 `taskbar -> out; pointer 203,1439; strip aside` → 10:48:56 `taskbar -> parked; … strip armed` → 0.45 秒后用户自己滑到带子上 `edge strip: the dock comes out`；10:48:58.974 再次 out/aside，任务栏开了 17 秒（用户在用），**期间程序坞没有出来**；10:49:15 parked/armed。无 WARN / ERROR。没验证的：“程序坞正为指针露着时任务栏出来 → 程序坞收回”这一条路径只按代码推，没有稳定复现的办法（指针停在带里的时候任务栏不会自己出来）。
 
 ## 决定与取舍
 
