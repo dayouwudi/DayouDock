@@ -243,8 +243,24 @@ try {
     Start-Sleep -Seconds 10
     $proc.Refresh(); $cpu1 = $proc.TotalProcessorTime
     "idle 10 s, dock hidden and the strip armed: cpu delta = $([math]::Round(($cpu1 - $cpu0).TotalMilliseconds)) ms, private = $([math]::Round($proc.PrivateMemorySize64 / 1MB, 1)) MB   (expected cpu delta under 100 ms)"
+    Assert-UserStillAway 'idle'
+
+    # 8. Smart hiding (the user's mode): the strip is up with the dock out on its own as well, as the shield over the
+    #    taskbar's seam (2026-12-22: the user swiped down under the dock on his own desktop and got the taskbar).
+    Stop-Process -Id $proc.Id -Force
+    Start-Sleep -Milliseconds 400
+    '{"Version":1,"ShowMode":"SmartHide","IconSize":64,"Magnification":1.6,"ShowRunningApps":true,"FirstRunDone":true,"Pinned":[{"Target":"C:\\Windows\\explorer.exe","Name":"Explorer"},{"Target":"C:\\Windows\\System32\\notepad.exe","Name":"Notepad"}]}' | Set-Content -Encoding UTF8 $config
+    $sw.Restart()
+    Start-Process -FilePath $exe
+    $ready8 = Wait-Log 'ready in' 20000
+    $proc = Get-Process DayouDock -ErrorAction SilentlyContinue | Select-Object -First 1
+    Start-Sleep -Milliseconds 2500
+    $h8 = Get-EdgeWindow
+    "smart hiding: started $ready8 after $($sw.ElapsedMilliseconds) ms; $(Get-Visibility); the strip found $($h8 -ne [IntPtr]::Zero), visible $([EdgeNative]::IsWindowVisible($h8))   (expected True; shown or hidden, as windows stand; found and visible True: the dock's stretch of the edge is the dock's whether it is in or out)"
+    "   the bottom edge under the dock reaches the strip: $(Point-IsOnTheStrip $stripMid ($sc.Bottom - 1))   (expected True: the seam the parked taskbar leaves is covered)"
+    "   the taskbar $($tb0.Top),$($tb0.Bottom) at the start, $(Get-TaskbarRect | ForEach-Object { $_.Top }) now   (expected parked as before)"
     "--- the dock's log: edge strip, visibility, warnings ---"
-    Select-String -Path $log -Pattern 'edge strip: the|visibility|WARN|ERROR' | ForEach-Object { $_.Line }
+    Select-String -Path $log -Pattern 'edge strip:|visibility|WARN|ERROR' | ForEach-Object { $_.Line }
 }
 finally {
     [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
