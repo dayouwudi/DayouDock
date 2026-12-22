@@ -2,8 +2,9 @@
 # feels the pointer, as long as the dock, although nothing is to be seen there (its picture is at an opacity of
 # 1/255). A pointer that rests in the strip brings the dock out without a click, and the dock stays out while the
 # pointer rests there; a pass along the edge is gone before the dwell is over and brings nothing out; the taskbar
-# does not slide out under it, and the edge beyond the strip's ends is left to the taskbar; once the pointer leaves
-# the strip and the dock, the dock goes back; and the strip
+# does not slide out under it, and the edge beyond the strip's ends is left to the taskbar; once the taskbar has been
+# out and parks again, the strip is above it still and the very last row of the screen under the dock still brings the
+# dock out; once the pointer leaves the strip and the dock, the dock goes back; and the strip
 # costs nothing while idle. A touch or a click as a message does nothing: the pointer is not really there. Bringing
 # the dock out needs the real pointer, so that step moves it with SetCursorPos (which is not input: the check that
 # the user is away is not disturbed) and is skipped while the screen is locked. The dock runs with a configuration of
@@ -32,6 +33,7 @@ public static class EdgeNative {
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(EdgePoint p);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder name, int size);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
 }
 '@
 Add-Type -AssemblyName System.Windows.Forms
@@ -201,6 +203,28 @@ try {
         [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
         Start-Sleep -Milliseconds 1500
         Assert-UserStillAway 'ends'
+
+        # 5c. The taskbar has been out once and parks again: Windows puts it on top each time it moves, and it would
+        #     then lie over the strip's last rows — the rows a pointer at the very edge of the screen reaches. The
+        #     strip must be above it again, and a swipe to the very last row under the dock must bring the dock out,
+        #     not the taskbar (2026-12-22 morning: three swipes, three times the taskbar, never the dock).
+        $sw.Restart()
+        $parked = $false
+        while ($sw.ElapsedMilliseconds -lt 6000) { $tb = Get-TaskbarRect; if ($tb.Top -ge ($sc.Bottom - 4)) { $parked = $true; break }; Start-Sleep -Milliseconds 200 }
+        "the taskbar parked again: $parked (after $($sw.ElapsedMilliseconds) ms; its top at $($tb.Top), the screen's bottom $($sc.Bottom))   (expected True within a few seconds)"
+        $above = $false; $z = [EdgeNative]::GetWindow(([EdgeNative]::FindWindowW('Shell_TrayWnd', $null)), 3); $i = 0
+        while ($z -ne [IntPtr]::Zero -and $i -lt 60) { if ($z -eq $h) { $above = $true; break }; $z = [EdgeNative]::GetWindow($z, 3); $i++ }
+        "the strip is above the parked taskbar: $above   (expected True)"
+        $summons0 = Get-SummonsCount
+        [void][EdgeNative]::SetCursorPos($stripMid, $sc.Bottom - 1)
+        $sw.Restart()
+        $out5c = Wait-Log 'visibility -> shown' 3000
+        $tb5c = Get-TaskbarRect
+        "pointer on the very last row of the screen under the dock: the dock came out: $out5c, after $($sw.ElapsedMilliseconds) ms; summons: $((Get-SummonsCount) - $summons0); the taskbar $($tb5c.Top),$($tb5c.Bottom)   (expected True within a few hundred ms; 1; the taskbar parked as before: its top at the screen's bottom minus 2)"
+        [void][EdgeNative]::SetCursorPos($cursor.X, $cursor.Y)
+        Start-Sleep -Milliseconds 1500
+        "   back, 1.5 s later: $(Get-Visibility)   (expected hidden)"
+        Assert-UserStillAway 'after the taskbar'
     }
 
     # 6. A pass along the edge: the pointer in the strip and gone before the dwell is over brings nothing out.
