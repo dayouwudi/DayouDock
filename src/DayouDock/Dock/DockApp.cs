@@ -66,7 +66,14 @@ internal sealed class DockApp : IDisposable
     private const int VK_SHIFT = 0x10;
     private const int WM_CLOSE = 0x0010;
 
-    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, TrimCheck = 5, Tooltip = 6, Refit = 7, Answer = 8, LaunchBase = 1000 }   // 4 was the edge wire's poll, which is gone
+    private enum TimerId { Rescan = 1, Peek = 2, Trim = 3, TrimCheck = 5, Tooltip = 6, Refit = 7, Answer = 8, Flash = 9, LaunchBase = 1000 }   // 4 was the edge wire's poll, which is gone
+
+    /// <summary>How long a taskbar that came out for a flashing button stays out before the dock ends the flashing: the user has this long to see which button it was.</summary>
+    private const int FlashGraceMs = 3000;
+    /// <summary>While the taskbar is out and the user is on it, the look that decides whether to end the flashing repeats this often; it stops as soon as the taskbar parks.</summary>
+    private const int FlashRecheckMs = 1000;
+    /// <summary>How long the windows are hidden when the dock makes a flashing taskbar go back (see EndTheFlashing).</summary>
+    private const int FlashHideMs = 50;
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -978,14 +985,72 @@ internal sealed class DockApp : IDisposable
                     _peeking = false;
                     UpdateVisibility();
                 }
+                // A taskbar that came out may have been called by a flashing button rather than the pointer: look
+                // once the grace period is over (see EndTheFlashing).
+                _flashEnded = false;
+                Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashGraceMs, 0);
             }
-            else UpdateEdgeStrip();
+            else
+            {
+                UpdateEdgeStrip();
+                Win32.KillTimer(_window.Handle, (nint)TimerId.Flash);
+                ShowWhatWasHidden();
+            }
             Win32.GetCursorPos(out POINT p);
             bool onTheEdge = PointerOnTheEdge();
             string strip = _edge is null ? "none" : _edge.Visible ? "armed" : "off";
             Log.Info($"taskbar -> {(now == null ? "missing" : now.Value ? "out" : "parked")}; pointer {p.X},{p.Y}; strip {(now == true ? "aside" : strip)}{(onTheEdge ? ", under the pointer" : "")}");
         }
         if (now != true) _edge?.StayOnTop();
+    }
+
+    private bool _flashEnded;   // the flashing that brought the taskbar out has been ended in this episode, see EndTheFlashing
+    private readonly List<nint> _hiddenToPark = new();   // windows hidden by EndTheFlashing, waiting to be shown again
+
+    /// <summary>
+    /// A taskbar that hides itself comes out when an application that is not in front flashes its button — a
+    /// message arrives in Teams or WeChat while the user is in another window — and stays out until that window is
+    /// switched to or goes away (2026-12-22, measured: FLASHW_STOP, ABM_ACTIVATE, hiding and showing the taskbar, a
+    /// dummy button, a pointer pass over the taskbar and a tool-window toggle all leave it out; it parks when the
+    /// flashing window is hidden and shown again, which takes its button away and back). No gentle way was found to
+    /// tell which window is flashing, so once the user has had the grace period to see which button it was, every
+    /// application window but the one in front is told to stop flashing and hidden for a moment, then shown where
+    /// it was (the user chose this over leaving the taskbar out, 2026-12-22). The user who is on the taskbar or at
+    /// the edge of the screen is left alone — having asked for the taskbar, they get the taskbar — and the look is
+    /// repeated while the taskbar stays out, so that it still ends when they step away.
+    /// </summary>
+    private void EndTheFlashing()
+    {
+        if (_taskbarOut != true) return;
+        Win32.GetCursorPos(out POINT p);
+        if (Taskbar.Contains(new Point(p.X, p.Y)) || PointerOnTheEdge())
+        {
+            Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashRecheckMs, 0);
+            return;
+        }
+        if (_flashEnded) return;
+        _flashEnded = true;
+        nint front = Win32.GetForegroundWindow();
+        int told = 0;
+        foreach (AppWindow window in _running.Windows)
+        {
+            if (window.Hwnd == front) continue;
+            if (Taskbar.StopFlashing(window.Hwnd)) told++;
+            if (Taskbar.HideInPlace(window.Hwnd)) _hiddenToPark.Add(window.Hwnd);
+        }
+        Log.Info($"taskbar out for {FlashGraceMs / 1000} s with the pointer away; told {told} windows to stop flashing, hid {_hiddenToPark.Count}");
+        // Shown again a moment later: long enough for the taskbar to see the buttons go, short enough not to be seen.
+        Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashHideMs, 0);
+    }
+
+    /// <summary>Shows what <see cref="EndTheFlashing"/> hid again; also called on the way out, so that no window is left hidden.</summary>
+    private void ShowWhatWasHidden()
+    {
+        if (_hiddenToPark.Count == 0) return;
+        int shown = 0;
+        foreach (nint hwnd in _hiddenToPark) if (Win32.IsWindow(hwnd) && Taskbar.ShowInPlace(hwnd)) shown++;
+        _hiddenToPark.Clear();
+        Log.Info($"showed {shown} windows again");
     }
 
     /// <summary>
@@ -1218,6 +1283,14 @@ internal sealed class DockApp : IDisposable
         {
             Win32.KillTimer(hwnd, id);
             TieWhatAnswered(final: true);
+        }
+        else if (id == (int)TimerId.Flash)
+        {
+            // The taskbar has been out since a button flashed: either its grace period is over (see EndTheFlashing),
+            // or the moment for which the windows were hidden has passed.
+            Win32.KillTimer(hwnd, id);
+            if (_hiddenToPark.Count > 0) ShowWhatWasHidden();
+            else EndTheFlashing();
         }
         else if (id >= (int)TimerId.LaunchBase)
         {
@@ -2654,6 +2727,7 @@ internal sealed class DockApp : IDisposable
         // which step threw was deleted by the restart).
         foreach (Action step in new Action[]
         {
+            ShowWhatWasHidden,
             () => Win32.DeregisterShellHookWindow(_window.Handle),
             () => { _tray?.Dispose(); _tray = null; },
             () => _running.Dispose(),

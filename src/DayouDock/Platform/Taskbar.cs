@@ -68,4 +68,40 @@ internal static class Taskbar
         if (tray == 0 || !Win32.GetWindowRect(tray, out RECT rect)) return null;
         return rect.Top < screen.Bottom - ParkedSliver;
     }
+
+    /// <summary>The taskbar's window, or zero when there is none.</summary>
+    public static nint Window() => Win32.FindWindowW("Shell_TrayWnd", null);
+
+    /// <summary>Whether a point of the screen lies on the taskbar's window — the strip it occupies while showing.</summary>
+    public static bool Contains(Point point)
+    {
+        nint tray = Window();
+        return tray != 0 && Win32.GetWindowRect(tray, out RECT rect) && ((Rectangle)rect).Contains(point);
+    }
+
+    /// <summary>
+    /// Ends the flashing of a window, which is what a taskbar button demanding attention is: an application that is
+    /// not in front calls FlashWindowEx on its window, the taskbar comes out of hiding to show the flashing button and
+    /// stays out until the window is switched to (2026-12-22, Teams and WeChat did it while the user was in another
+    /// window). A window that is not flashing is left as it is. True when Windows took the request.
+    /// </summary>
+    public static bool StopFlashing(nint window)
+    {
+        var info = new Win32.FLASHWINFO { cbSize = (uint)Marshal.SizeOf<Win32.FLASHWINFO>(), hwnd = window, dwFlags = Win32.FLASHW_STOP };
+        return Win32.FlashWindowEx(ref info);
+    }
+
+    /// <summary>
+    /// Hides a window for a moment without touching its place, size, order or activation (see ShowInPlace), and
+    /// shows it again where it was. A hidden window loses its taskbar button, and a taskbar that came out for a
+    /// flashing button re-thinks its auto-hide when the button goes: hiding and showing the window for a moment is
+    /// the only gentle way found to make such a taskbar go back (2026-12-22). The window is not activated, not
+    /// restored, not raised; a minimized window stays minimized.
+    /// </summary>
+    public static bool HideInPlace(nint window) =>
+        Win32.SetWindowPos(window, 0, 0, 0, 0, 0, Win32.SWP_HIDEWINDOW | Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
+
+    /// <summary>Shows a window hidden by <see cref="HideInPlace"/> again, where it was (never activates it).</summary>
+    public static bool ShowInPlace(nint window) =>
+        Win32.SetWindowPos(window, 0, 0, 0, 0, 0, Win32.SWP_SHOWWINDOW | Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
 }

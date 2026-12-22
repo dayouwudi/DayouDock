@@ -199,7 +199,7 @@ internal static partial class Win32
     public const string DockWindowClass = "DayouDock.LayeredWindow";
     public const int MA_NOACTIVATE = 1;
     public const int SW_HIDE = 0, SW_SHOWNOACTIVATE = 4, SW_SHOWNA = 8;
-    public const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
+    public const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040, SWP_HIDEWINDOW = 0x0080;
     public const uint ULW_ALPHA = 0x00000002;
     public const uint TME_LEAVE = 0x00000002;
     public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;

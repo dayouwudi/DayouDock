@@ -115,6 +115,21 @@ internal static partial class Win32
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool GetWindowPlacement(nint hWnd, ref WINDOWPLACEMENT placement);
 
+    /// <summary>FLASHWINFO for FlashWindowEx; the size must be set before the call.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FLASHWINFO
+    {
+        public uint cbSize;
+        public nint hwnd;
+        public uint dwFlags, uCount, dwTimeout;
+    }
+
+    /// <summary>FLASHW_STOP: ends a window's flashing (the taskbar button demanding attention); a window that is not flashing is left as it is.</summary>
+    public const uint FLASHW_STOP = 0;
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool FlashWindowEx(ref FLASHWINFO info);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern int GetWindowTextW(nint hWnd, StringBuilder text, int max);
 
