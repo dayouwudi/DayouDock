@@ -31,7 +31,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Drawing.Common" Version="10.0.*" />
+    <!-- Pinned (2026-12-23): a floating version means a new build may pull in a different package than the one measured and published before. -->
+    <PackageReference Include="System.Drawing.Common" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>

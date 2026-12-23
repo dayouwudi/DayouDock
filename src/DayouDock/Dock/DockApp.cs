@@ -133,6 +133,7 @@ internal sealed class DockApp : IDisposable
     private DockItem? _answerItem;                      // that icon, until the look a moment later
     private Rectangle _workArea, _monitorArea;
     private uint _taskbarCreated;
+    private uint _shellHook;                            // the message the shell hook sends to, see Start
     private bool _exitRequested;
     private bool _rescanScheduled;
 
@@ -169,6 +170,10 @@ internal sealed class DockApp : IDisposable
     public void Start()
     {
         _taskbarCreated = Win32.RegisterWindowMessageW("TaskbarCreated");
+        // The shell hook brings HSHELL_FLASH for every window that starts flashing its button, in any process; it is
+        // what tells EndTheFlashing which window called the taskbar out (2026-12-23). The hook is registered before
+        // the message id is known, so the messages that arrive in between are ignored.
+        _shellHook = Win32.RegisterWindowMessageW("SHELLHOOK");
         Win32.RegisterShellHookWindow(_window.Handle);
         _style = CurrentStyle();
         _hasVariableFont = HasFont("Segoe UI Variable Text");
@@ -500,7 +505,8 @@ internal sealed class DockApp : IDisposable
         for (int i = 2; i >= 1; i--)
         {
             using var behind = Imaging.RoundedRect(new RectangleF(x + i * step, y - i * step, w, h), side * 0.08f);
-            g.FillPath(new SolidBrush(Color.FromArgb(105, Color.White)), behind);
+            using var sheen = new SolidBrush(Color.FromArgb(105, Color.White));
+            g.FillPath(sheen, behind);
             g.DrawPath(frame, behind);
         }
         using var top = Imaging.RoundedRect(new RectangleF(x, y, w, h), side * 0.08f);
@@ -546,6 +552,16 @@ internal sealed class DockApp : IDisposable
         FitOverflowEntry();
         if (_folded.Count > 0 && _overflowEntry is { } overflow) visible.Add(overflow);
         _visible = visible;
+        if (_dragging && _dragItem is { } dragged && visible.Contains(dragged) && _dragIndex >= 0)
+        {
+            // The list was rebuilt in the pinned order while an icon is being dragged (a scan saw a window come or
+            // go): put the dragged icon back where the pointer has taken it, so that the index the drag works with
+            // is its own again. On 2026-12-23 the index went on pointing at its old place, which now held another
+            // icon — and releasing outside the plate unpinned that one.
+            visible.Remove(dragged);
+            _dragIndex = Math.Clamp(_dragIndex, 0, _pinned.Count - 1);
+            visible.Insert(_dragIndex, dragged);
+        }
         _hoverIndex = -1;
 
         int n = Math.Max(1, visible.Count);
@@ -579,6 +595,12 @@ internal sealed class DockApp : IDisposable
         _g = new Geometry { Window = window, Plate = plate, Baseline = baseline, MainStart = mainStart, PlateLength = plateLength };
         _window.SetBounds(window.X, window.Y, window.Width, window.Height);
         AssignRestCenters();
+        if (_dragging && _dragItem is { } d)
+        {
+            // Rest centers were handed out afresh: the dragged icon goes back under the pointer (DragTo sets both).
+            float half = _m.IconBase / 2f;
+            d.Center = d.CenterTarget = Math.Clamp(_dragAlong, _g.MainStart + half, _g.MainStart + _g.PlateLength - 2 * _m.PlateSidePad - half);
+        }
         UpdateEdgeStrip();
         if (changed) RebuildGlass();   // the plate moved: re-bake it (the cached wallpaper is reused)
     }
@@ -995,6 +1017,7 @@ internal sealed class DockApp : IDisposable
                 UpdateEdgeStrip();
                 Win32.KillTimer(_window.Handle, (nint)TimerId.Flash);
                 ShowWhatWasHidden();
+                _flashed.Clear();
             }
             Win32.GetCursorPos(out POINT p);
             bool onTheEdge = PointerOnTheEdge();
@@ -1004,20 +1027,32 @@ internal sealed class DockApp : IDisposable
         if (now != true) _edge?.StayOnTop();
     }
 
-    private bool _flashEnded;   // the flashing that brought the taskbar out has been ended in this episode, see EndTheFlashing
+    private bool _flashEnded;   // the flashing that brought the taskbar out has been dealt with in this episode, see EndTheFlashing
+    private readonly List<nint> _flashed = new();   // windows that flashed their button since the taskbar last parked
     private readonly List<nint> _hiddenToPark = new();   // windows hidden by EndTheFlashing, waiting to be shown again
+
+    private void NoteFlash(nint hwnd)
+    {
+        if (hwnd == 0) return;
+        // The shell also says so when a flashing window is shown again after being hidden, so two lines per episode are normal.
+        Log.Info($"button flashes: {Describe(hwnd)}");
+        _flashed.RemoveAll(h => !Win32.IsWindow(h));
+        if (!_flashed.Contains(hwnd)) _flashed.Add(hwnd);
+    }
 
     /// <summary>
     /// A taskbar that hides itself comes out when an application that is not in front flashes its button — a
     /// message arrives in Teams or WeChat while the user is in another window — and stays out until that window is
     /// switched to or goes away (2026-12-22, measured: FLASHW_STOP, ABM_ACTIVATE, hiding and showing the taskbar, a
     /// dummy button, a pointer pass over the taskbar and a tool-window toggle all leave it out; it parks when the
-    /// flashing window is hidden and shown again, which takes its button away and back). No gentle way was found to
-    /// tell which window is flashing, so once the user has had the grace period to see which button it was, every
-    /// application window but the one in front is told to stop flashing and hidden for a moment, then shown where
-    /// it was (the user chose this over leaving the taskbar out, 2026-12-22). The user who is on the taskbar or at
-    /// the edge of the screen is left alone — having asked for the taskbar, they get the taskbar — and the look is
-    /// repeated while the taskbar stays out, so that it still ends when they step away.
+    /// flashing window is hidden and shown again, which takes its button away and back). The shell hook names the
+    /// window when it starts flashing (HSHELL_FLASH, 2026-12-23), so once the user has had the grace period to see
+    /// which button it was, those windows — and no others — are told to stop flashing and hidden for a moment, then
+    /// shown where they were (the user chose this over leaving the taskbar out, 2026-12-22). Until then every
+    /// window but the one in front was hidden on each of the two days' 74 episodes, Start menu included. A taskbar
+    /// that came out with no flash seen is left alone: the user asked for it, or the window is gone. The user who is
+    /// on the taskbar or at the edge of the screen is left alone — having asked for the taskbar, they get the
+    /// taskbar — and the look is repeated while the taskbar stays out, so that it still ends when they step away.
     /// </summary>
     private void EndTheFlashing()
     {
@@ -1031,16 +1066,28 @@ internal sealed class DockApp : IDisposable
         if (_flashEnded) return;
         _flashEnded = true;
         nint front = Win32.GetForegroundWindow();
-        int told = 0;
-        foreach (AppWindow window in _running.Windows)
+        _flashed.RemoveAll(h => !Win32.IsWindow(h));
+        if (_flashed.Count == 0)
         {
-            if (window.Hwnd == front) continue;
-            if (Taskbar.StopFlashing(window.Hwnd)) told++;
-            if (Taskbar.HideInPlace(window.Hwnd)) _hiddenToPark.Add(window.Hwnd);
+            Log.Info($"taskbar out for {FlashGraceMs / 1000} s with the pointer away; no button flashed since it came out, leaving it");
+            return;
         }
-        Log.Info($"taskbar out for {FlashGraceMs / 1000} s with the pointer away; told {told} windows to stop flashing, hid {_hiddenToPark.Count}");
+        int hidden = 0;
+        foreach (nint hwnd in _flashed)
+        {
+            if (hwnd == front) continue;
+            Taskbar.StopFlashing(hwnd);
+            if (Taskbar.HideInPlace(hwnd)) { _hiddenToPark.Add(hwnd); hidden++; }
+        }
+        Log.Info($"taskbar out for {FlashGraceMs / 1000} s with the pointer away; {_flashed.Count} window(s) flashed: {string.Join(", ", _flashed.Select(Describe))}; hid {hidden}");
         // Shown again a moment later: long enough for the taskbar to see the buttons go, short enough not to be seen.
-        Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashHideMs, 0);
+        if (_hiddenToPark.Count > 0) Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashHideMs, 0);
+    }
+
+    private static string Describe(nint hwnd)
+    {
+        string title = RunningApps.TitleOf(hwnd);
+        return title.Length == 0 ? $"0x{hwnd:X}" : $"\u201c{title}\u201d";
     }
 
     /// <summary>Shows what <see cref="EndTheFlashing"/> hid again; also called on the way out, so that no window is left hidden.</summary>
@@ -1118,6 +1165,13 @@ internal sealed class DockApp : IDisposable
         // DayouDock was started a second time (from the Start menu, say): show the dock, as the tray menu does.
         if (msg == WM_APP.ShowDock) { RunCommand(Cmd.ShowDock, null); return 0; }
         if (_taskbarCreated != 0 && msg == _taskbarCreated) { _tray?.Readd("DayouDock"); ApplyTaskbarSetting(); return 0; }
+        if (_shellHook != 0 && msg == _shellHook)
+        {
+            // Only the flashes matter here (HSHELL_WINDOWACTIVATED and the rest arrive on every switch); the window
+            // that flashed is remembered until the taskbar parks again, see EndTheFlashing.
+            if (wParam == (nint)Win32.HSHELL_FLASH) NoteFlash(lParam);
+            return 0;
+        }
 
         switch (msg)
         {
@@ -1295,15 +1349,18 @@ internal sealed class DockApp : IDisposable
         else if (id >= (int)TimerId.LaunchBase)
         {
             Win32.KillTimer(hwnd, id);
-            int index = id - (int)TimerId.LaunchBase;
-            if (index >= 0 && index < _visible.Count)
+            // The timer is tied to the icon, not to its place: the list is rebuilt while the launch is pending, and
+            // the place then holds another icon, which bounced instead (2026-12-23).
+            if (_launchTimers.Remove(id, out DockItem? item))
             {
-                DockItem item = _visible[index];
                 if (item.LaunchPending && !item.HasWindows) StartBounce(item, 3);   // macOS: keeps bouncing when no window appears
                 item.LaunchPending = false;
             }
         }
     }
+
+    private readonly Dictionary<int, DockItem> _launchTimers = new();   // launch-pending timers by timer id, see Launch
+    private int _nextLaunchTimer = (int)TimerId.LaunchBase;
 
     /// <summary>
     /// Hands memory back: a full collection, which also gives freed segments to Windows, then the empty pages of the
@@ -1436,17 +1493,23 @@ internal sealed class DockApp : IDisposable
         _dragRemove = false;
         _dropOnMore = false;
         _dragIndex = _pressIndex;
+        _dragItem = _dragIndex >= 0 && _dragIndex < _visible.Count ? _visible[_dragIndex] : null;
         // The entries to the sheets stay where they are: there is nothing to drag, and the "more apps" one is what
         // others are dropped on.
-        if (_dragIndex < 0 || _visible[_dragIndex] == _moreEntry || _visible[_dragIndex] == _overflowEntry) { _dragging = false; return; }
-        Log.Info($"drag start '{_visible[_dragIndex].Info.Name}'");
+        if (_dragItem is null || _dragItem == _moreEntry || _dragItem == _overflowEntry) { _dragging = false; _dragItem = null; return; }
+        Log.Info($"drag start '{_dragItem.Info.Name}'");
         _hoverIndex = -1;
         UpdateMagnification();
     }
 
+    /// <summary>The icon under the pointer during a drag: the index is into <see cref="_visible"/>, which a scan may rebuild (see RefreshLayout); the item is the same throughout.</summary>
+    private DockItem? _dragItem;
+    private float _dragAlong;   // where along the plate the pointer last held the dragged icon
+
     private void DragTo(float along, Point p)
     {
-        DockItem item = _visible[_dragIndex];
+        DockItem item = _dragItem ?? _visible[_dragIndex];
+        _dragAlong = along;
         float half = _m.IconBase / 2f;
         item.Center = item.CenterTarget = Math.Clamp(along, _g.MainStart + half, _g.MainStart + _g.PlateLength - 2 * _m.PlateSidePad - half);
         item.Scale = item.ScaleTarget = 1f;
@@ -1491,7 +1554,9 @@ internal sealed class DockApp : IDisposable
     {
         _dragging = false;
         Win32.ReleaseCapture();
-        DockItem item = _visible[_dragIndex];
+        DockItem? item = _dragItem;
+        _dragItem = null;
+        if (item is null) return;
         bool toMore = _dropOnMore;
         _dropOnMore = false;
         if (_moreEntry is { } entry) entry.Scale = entry.ScaleTarget = 1f;
@@ -1633,8 +1698,9 @@ internal sealed class DockApp : IDisposable
             // What was started is remembered for a moment: windows that come up from a launcher's child are recognised by it.
             item.LaunchedProcessId = processId;
             item.LaunchedAt = _clock.Elapsed.TotalSeconds;
-            int index = _visible.IndexOf(item);
-            if (index >= 0) Win32.SetTimer(_window.Handle, (nint)((int)TimerId.LaunchBase + index), LaunchTimeoutMs, 0);
+            int timerId = _nextLaunchTimer++;
+            _launchTimers[timerId] = item;
+            Win32.SetTimer(_window.Handle, (nint)timerId, LaunchTimeoutMs, 0);
             // An app that is already running elsewhere only came forward; which window answered is seen in a moment.
             _answerFrom = frontBefore;
             _answerItem = item;
@@ -1795,7 +1861,7 @@ internal sealed class DockApp : IDisposable
         {
             float scale = item.Scale, center = item.Center;
             active |= Approach(ref scale, item.ScaleTarget, kScale, 0.002f);
-            if (!_dragging || item != _visible[_dragIndex]) active |= Approach(ref center, item.CenterTarget, kMove, 0.25f);
+            if (!_dragging || item != _dragItem) active |= Approach(ref center, item.CenterTarget, kMove, 0.25f);
             item.Scale = scale;
             item.Center = center;
             if (item.BounceStart >= 0)
@@ -1857,7 +1923,7 @@ internal sealed class DockApp : IDisposable
 
         if (!float.IsNaN(_g.SeparatorAt)) DrawSeparator(g);
 
-        DockItem? dragging = _dragging && _dragIndex >= 0 ? _visible[_dragIndex] : null;
+        DockItem? dragging = _dragging ? _dragItem : null;
         foreach (DockItem item in _visible)
         {
             RectangleF rect = ItemRect(item, now);

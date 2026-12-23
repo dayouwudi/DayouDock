@@ -83,7 +83,9 @@ internal static class Taskbar
     /// Ends the flashing of a window, which is what a taskbar button demanding attention is: an application that is
     /// not in front calls FlashWindowEx on its window, the taskbar comes out of hiding to show the flashing button and
     /// stays out until the window is switched to (2026-12-22, Teams and WeChat did it while the user was in another
-    /// window). A window that is not flashing is left as it is. True when Windows took the request.
+    /// window). A window that is not flashing is left as it is. The return value is not a sign of success: it says
+    /// whether the window's title bar was in its active state before the call, whatever that means for a window that
+    /// never flashed (2026-12-23). Which windows flash is known from the shell hook (DockApp.NoteFlash).
     /// </summary>
     public static bool StopFlashing(nint window)
     {

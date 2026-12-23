@@ -127,6 +127,13 @@ internal static partial class Win32
     /// <summary>FLASHW_STOP: ends a window's flashing (the taskbar button demanding attention); a window that is not flashing is left as it is.</summary>
     public const uint FLASHW_STOP = 0;
 
+    /// <summary>
+    /// HSHELL_FLASH, as the wParam of the message RegisterWindowMessage("SHELLHOOK") brings to a window registered
+    /// with RegisterShellHookWindow: a window started to flash its button; lParam is that window. The SDK headers
+    /// say 0x8000; what this Windows sends is 0x8006 (measured 2026-12-23, 26300).
+    /// </summary>
+    public const int HSHELL_FLASH = 0x8006;
+
     [DllImport("user32.dll", ExactSpelling = true)]
     internal static extern bool FlashWindowEx(ref FLASHWINFO info);
 

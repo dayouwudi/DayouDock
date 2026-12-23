@@ -107,6 +107,7 @@ internal sealed class RunningApps : IDisposable
             if (_windows.TryGetValue(hwnd, out var active)) active.LastActive = ++_activeStamp;
         }
         if (evtType is Win32.EVENT_OBJECT_LOCATIONCHANGE or Win32.EVENT_OBJECT_SHOW or Win32.EVENT_OBJECT_HIDE) Moved?.Invoke(hwnd);
+        lock (_gate) _triggers[evtType] = _triggers.TryGetValue(evtType, out int seen) ? seen + 1 : 1;
         Invalidated?.Invoke(evtType != Win32.EVENT_OBJECT_LOCATIONCHANGE);
     }
 
@@ -131,14 +132,53 @@ internal sealed class RunningApps : IDisposable
         bool changed;
         int count;
         lock (_gate) count = ScanCore(out changed);
+        double enumerateMs = Since(started);
         if (raiseEvents)
         {
             Scanned?.Invoke();
             if (changed) Changed?.Invoke();
         }
-        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        if (ms > 2) Log.Info($"window scan took {ms:F1} ms ({count} windows)");
+        double ms = Since(started);
+        // A hot path: quiet scans are not written (two days of them made 36,000 lines, nine tenths of the log,
+        // 2026-12-23). A slow one is, split into the enumeration and what followed it in the owner's handlers (the
+        // layout and the paint), so that a stall can be told apart; and one line an hour says how many there were
+        // and what set them off — a machine nobody touches should not be scanned a thousand times an hour.
+        lock (_gate) CountScan();
+        if (ms > 50) Log.Info($"window scan took {ms:F0} ms ({count} windows): {enumerateMs:F0} ms to enumerate, {ms - enumerateMs:F0} ms in what followed");
     }
+
+    private static double Since(long started) => (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    private readonly Dictionary<uint, int> _triggers = new();   // event types that asked for a scan this hour
+    private int _scansThisHour;
+    private long _hour = -1;
+
+    private void CountScan()
+    {
+        long hour = DateTime.UtcNow.Ticks / TimeSpan.TicksPerHour;
+        if (hour != _hour)
+        {
+            if (_scansThisHour > 0) Log.Info($"window scans in the hour to {DateTime.Now:HH:mm}: {_scansThisHour} (events: {string.Join(", ", _triggers.OrderByDescending(t => t.Value).Select(t => $"{EventName(t.Key)} {t.Value}"))})");
+            _hour = hour;
+            _scansThisHour = 0;
+            _triggers.Clear();
+        }
+        _scansThisHour++;
+    }
+
+    private static string EventName(uint type) => type switch
+    {
+        Win32.EVENT_SYSTEM_FOREGROUND => "foreground",
+        Win32.EVENT_SYSTEM_MINIMIZESTART => "minimize",
+        Win32.EVENT_SYSTEM_MINIMIZEEND => "restored",
+        Win32.EVENT_OBJECT_SHOW => "show",
+        Win32.EVENT_OBJECT_HIDE => "hide",
+        Win32.EVENT_OBJECT_DESTROY => "destroy",
+        Win32.EVENT_OBJECT_CLOAKED => "cloaked",
+        Win32.EVENT_OBJECT_UNCLOAKED => "uncloaked",
+        Win32.EVENT_OBJECT_LOCATIONCHANGE => "move",
+        _ => $"0x{type:X}",
+    };
 
     /// <summary>One enumeration pass. Returns how many windows were found, and whether anything the dock draws changed.</summary>
     private int ScanCore(out bool changed)
@@ -247,8 +287,12 @@ internal sealed class RunningApps : IDisposable
             if (title.Length == 0 || !string.Equals(KeyFor(hwnd, processId, cls), key, StringComparison.OrdinalIgnoreCase)) return true;
 
             var placement = new Win32.WINDOWPLACEMENT { Length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
-            RECT bounds = placement.NormalPosition;
-            long area = Win32.GetWindowPlacement(hwnd, ref placement) ? (long)Math.Max(0, bounds.Width) * Math.Max(0, bounds.Height) : 0;
+            long area = 0;
+            if (Win32.GetWindowPlacement(hwnd, ref placement))
+            {
+                RECT bounds = placement.NormalPosition;   // filled in by the call above; read only after it
+                area = (long)Math.Max(0, bounds.Width) * Math.Max(0, bounds.Height);
+            }
             if (best is null || area > bestArea)
             {
                 bestArea = area;
@@ -356,7 +400,7 @@ internal sealed class RunningApps : IDisposable
         return first > 0 && last > first ? full[..first] + "_" + full[(last + 1)..] : null;
     }
 
-    private static string TitleOf(nint hwnd)
+    internal static string TitleOf(nint hwnd)
     {
         int length = Win32.GetWindowTextLengthW(hwnd);
         if (length <= 0) return "";
