@@ -1,6 +1,7 @@
 # Lists where a process's committed private memory lives, grouped by allocation base (largest first).
-# Starts DayouDock, lets it settle (entrance, icon loading, the one-time memory trim), dumps, then stops it.
-param([string]$Exe = '', [int]$SettleSeconds = 8, [int]$Top = 25)
+# Starts DayouDock, lets it settle (entrance, icon loading, the one-time memory trim), dumps, then stops it
+# and starts the user's dock again. With -ProcessId it dumps a running one and touches nothing.
+param([string]$Exe = '', [int]$SettleSeconds = 8, [int]$Top = 25, [int]$ProcessId = 0)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -44,6 +45,14 @@ public static class MemMapNative {
 }
 '@
 
+if ($ProcessId -ne 0) {
+    $p = Get-Process -Id $ProcessId
+    $rows = [MemMapNative]::Dump($p.Id)
+    $total = 0; foreach ($r in $rows) { $total += $r[1] }
+    "process private bytes = $([math]::Round($p.PrivateMemorySize64 / 1MB, 1)) MB; committed private regions = $([math]::Round($total / 1MB, 1)) MB in $($rows.Count) allocations"
+    foreach ($r in $rows | Select-Object -First $Top) { "  {1,8:N1} MB  base=0x{0:X12}  protect=0x{2:X}" -f $r[0], ($r[1] / 1MB), $r[2] }
+    return
+}
 Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 try {
@@ -60,4 +69,5 @@ try {
 }
 finally {
     Get-Process DayouDock -ErrorAction SilentlyContinue | Stop-Process -Force
+    & "$PSScriptRoot\start-dock.ps1"
 }
