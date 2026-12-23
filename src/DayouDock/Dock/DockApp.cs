@@ -1508,7 +1508,20 @@ internal sealed class DockApp : IDisposable
     {
         if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
         if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
-        if (!item.HasWindows) { Launch(item); return; }
+        if (!item.HasWindows)
+        {
+            // An app closed to its tray keeps its main window hidden, and starting the program again would open a
+            // second copy of it (WeChat offers a new login). The hidden window is shown instead, as its tray icon does.
+            if (_running.HiddenMainWindow(item.Key) is { } hidden)
+            {
+                Log.Info($"'{item.Info.Name}' shows no window but keeps one hidden; showing {hidden.Hwnd} (\"{hidden.Title}\") instead of starting again");
+                BringToFront(hidden);
+                StartBounce(item, 1);
+                return;
+            }
+            Launch(item);
+            return;
+        }
         if (NewestWindow(item) is not { } target) return;
         BringToFront(target);
         StartBounce(item, 1);
@@ -1525,13 +1538,16 @@ internal sealed class DockApp : IDisposable
     private static void BringToFront(AppWindow target)
     {
         nint hwnd = target.Hwnd;
-        if (!target.Minimized && Win32.GetForegroundWindow() == hwnd) return;
+        bool hidden = !Win32.IsWindowVisible(hwnd);
+        if (!target.Minimized && !hidden && Win32.GetForegroundWindow() == hwnd) return;
         bool restored = false;
         if (target.Minimized)
         {
             Win32.ShowWindow(hwnd, Win32.SW_RESTORE);
             restored = !Win32.IsIconic(hwnd);
         }
+        // A hidden window is shown first: Windows hands the focus to no hidden window.
+        if (hidden) Win32.ShowWindow(hwnd, Win32.SW_SHOW);
         bool granted = Win32.SetForegroundWindow(hwnd);
         bool inFront = Win32.GetForegroundWindow() == hwnd;
         bool attached = false;
@@ -1554,7 +1570,7 @@ internal sealed class DockApp : IDisposable
             }
             finally { if (attached) Win32.AttachThreadInput(ours, theirs, false); }
         }
-        Log.Info($"switch to window {hwnd} of '{target.Key}' (\"{target.Title}\"): was minimized {target.Minimized}, restored {restored}, request granted {granted}, in front {inFront}, input shared {attached}");
+        Log.Info($"switch to window {hwnd} of '{target.Key}' (\"{target.Title}\"): was minimized {target.Minimized}, was hidden {hidden}, restored {restored}, request granted {granted}, in front {inFront}, input shared {attached}");
     }
 
     /// <summary>

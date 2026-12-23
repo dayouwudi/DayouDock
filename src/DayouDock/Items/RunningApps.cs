@@ -180,20 +180,8 @@ internal sealed class RunningApps : IDisposable
     internal bool IsAppWindow(nint hwnd, out AppWindow? window)
     {
         window = null;
-        if (hwnd == 0 || !Win32.IsWindowVisible(hwnd)) return false;
-        uint threadId = Win32.GetWindowThreadProcessId(hwnd, out uint processId);
-        if (processId == 0 || processId == _ownProcessId) return false;
-
-        var className = new StringBuilder(128);
-        Win32.GetClassNameW(hwnd, className, className.Capacity);
-        string cls = className.ToString();
-        if (s_hiddenClasses.Contains(cls)) return false;
-
-        const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
-        int exStyle = (int)Win32.GetWindowLongPtrW(hwnd, Win32.GWL_EXSTYLE);
-        if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) return false;
-        if (Win32.GetAncestor(hwnd, Win32.GA_ROOTOWNER) != hwnd) return false;
-        if (Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
+        if (hwnd == 0 || !Win32.IsWindowVisible(hwnd) || Cloaked(hwnd)) return false;
+        if (!IsAppWindowKind(hwnd, out uint processId, out string cls)) return false;
 
         string title = TitleOf(hwnd);
         if (title.Length == 0 && cls != "ApplicationFrameWindow") return false;
@@ -210,6 +198,65 @@ internal sealed class RunningApps : IDisposable
             LastActive = hwnd == ForegroundWindow ? ++_activeStamp : 0,
         };
         return true;
+    }
+
+    /// <summary>
+    /// The tests every application window passes, shown or hidden: another process, a class the shell keeps to
+    /// itself, no tool-window or non-activating style, owned by nothing. False with zeros otherwise.
+    /// </summary>
+    private bool IsAppWindowKind(nint hwnd, out uint processId, out string cls)
+    {
+        processId = 0;
+        cls = "";
+        if (hwnd == 0) return false;
+        _ = Win32.GetWindowThreadProcessId(hwnd, out processId);
+        if (processId == 0 || processId == _ownProcessId) return false;
+
+        var className = new StringBuilder(128);
+        Win32.GetClassNameW(hwnd, className, className.Capacity);
+        cls = className.ToString();
+        if (s_hiddenClasses.Contains(cls)) return false;
+
+        const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000;
+        int exStyle = (int)Win32.GetWindowLongPtrW(hwnd, Win32.GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) return false;
+        return Win32.GetAncestor(hwnd, Win32.GA_ROOTOWNER) == hwnd;
+    }
+
+    /// <summary>Whether the desktop window manager has cloaked the window (a suspended store app's frame, a shell view switched away).</summary>
+    private static bool Cloaked(nint hwnd) =>
+        Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
+
+    /// <summary>
+    /// The main window of an app that is running but shows none: an app closed to its tray icon hides its window
+    /// instead of ending, and starting its program again would open a second copy of it (WeChat offers a new login
+    /// for another account). Asked only when a click would otherwise launch. The window passes the tests of
+    /// <see cref="IsAppWindow"/> except that it is hidden or cloaked and must carry a title; the frames of store
+    /// apps are left to the shell. Among the app's such windows the biggest one is the one. Null when there is none.
+    /// </summary>
+    public AppWindow? HiddenMainWindow(string key)
+    {
+        if (key.Length == 0) return null;
+        AppWindow? best = null;
+        long bestArea = 0;
+        Win32.EnumWindows((hwnd, _) =>
+        {
+            if (Win32.IsWindowVisible(hwnd) && !Cloaked(hwnd)) return true;   // a shown window is the scan's business
+            if (!IsAppWindowKind(hwnd, out uint processId, out string cls) || cls == "ApplicationFrameWindow") return true;
+            string title = TitleOf(hwnd);
+            if (title.Length == 0 || !string.Equals(KeyFor(hwnd, processId, cls), key, StringComparison.OrdinalIgnoreCase)) return true;
+
+            var placement = new Win32.WINDOWPLACEMENT { Length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
+            RECT bounds = placement.NormalPosition;
+            long area = Win32.GetWindowPlacement(hwnd, ref placement) ? (long)Math.Max(0, bounds.Width) * Math.Max(0, bounds.Height) : 0;
+            if (best is null || area > bestArea)
+            {
+                bestArea = area;
+                best = new AppWindow(hwnd, title, key, processId) { Minimized = Win32.IsIconic(hwnd) };
+            }
+            return true;
+        }, 0);
+        return best;
     }
 
     private string KeyFor(nint hwnd, uint processId, string cls)
