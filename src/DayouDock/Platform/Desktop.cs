@@ -32,23 +32,30 @@ internal static class AutoStart
     }
 }
 
-/// <summary>Puts DayouDock into the user's Start menu, where it can be started by hand once it has been ended.</summary>
-internal static class StartMenu
+/// <summary>
+/// Puts a "DayouDock" shortcut where the dock can be started by hand once it has been ended: the user's Start menu,
+/// and the desktop (2026-12-23: the dock had gone away over lunch and there was nothing on the desktop to click).
+/// The desktop one is under our own desktop layer while the dock runs, so it shows exactly when it is needed.
+/// </summary>
+internal static class Shortcuts
 {
     private static readonly Guid ShellLinkClass = new("00021401-0000-0000-C000-000000000046");
 
-    /// <summary>
-    /// Points the Start menu's "DayouDock" entry at this program. A file in the user's own Start menu folder, no admin
-    /// rights; made again only when it is missing or leads to another copy. Never throws.
-    /// </summary>
+    /// <summary>Points both shortcuts at this program. Files in the user's own folders, no admin rights; made again only when missing or leading to another copy. Never throws.</summary>
+    public static void EnsureShortcuts()
+    {
+        Ensure(Environment.SpecialFolder.Programs, "start menu");
+        Ensure(Environment.SpecialFolder.DesktopDirectory, "desktop");
+    }
+
     [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "COM class activation: the runtime calls CoCreateInstance, no constructor metadata is involved.")]
-    public static void EnsureShortcut()
+    private static void Ensure(Environment.SpecialFolder folder, string where)
     {
         try
         {
             string? exe = Environment.ProcessPath;
             if (exe is null || !File.Exists(exe)) return;
-            string link = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "DayouDock.lnk");
+            string link = Path.Combine(Environment.GetFolderPath(folder), "DayouDock.lnk");
             var file = (IPersistFile)Activator.CreateInstance(Type.GetTypeFromCLSID(ShellLinkClass)!)!;
             try
             {
@@ -64,13 +71,13 @@ internal static class StartMenu
                 shellLink.SetPath(exe);
                 shellLink.SetDescription("DayouDock");
                 file.Save(link, true);
-                Log.Info($"start menu: the DayouDock entry now points at {exe}");
+                Log.Info($"{where}: the DayouDock shortcut now points at {exe}");
             }
             finally { System.Runtime.InteropServices.Marshal.ReleaseComObject(file); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException or InvalidCastException)
         {
-            Log.Warn($"start menu: the entry could not be made: {ex.Message}");
+            Log.Warn($"{where}: the shortcut could not be made: {ex.Message}");
         }
     }
 }

@@ -189,8 +189,8 @@ internal static class Program
 
             using var app = new DockApp(config, showWelcome: firstRun);
             app.Start();
-            // The Start menu gets its "DayouDock" entry, so that the dock can be started by hand once it has been ended.
-            StartMenu.EnsureShortcut();
+            // The Start menu and the desktop get a "DayouDock" shortcut, so that the dock can be started by hand once it has been ended.
+            Shortcuts.EnsureShortcuts();
             Log.Info($"working set {Environment.WorkingSet / 1048576.0:F1} MB at start");
             return Win32.MessageLoop();
         }

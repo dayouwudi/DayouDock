@@ -1185,7 +1185,7 @@ internal sealed class DockApp : IDisposable
                 _pressed = false;
                 if (_dragging) EndDrag();
                 return 0;
-            case WM.CLOSE: Exit(); return 0;
+            case WM.CLOSE: Exit("the window was asked to close"); return 0;
             case WM.TIMER: OnTimer((int)wParam); return 0;
 
             // The system *sends* the messages below from other processes. COM calls are refused while a sent
@@ -2663,7 +2663,7 @@ internal sealed class DockApp : IDisposable
             case Cmd.AddApp: ShowPicker(); break;
             case Cmd.AddFolder: AddPicked(folders: true); break;
             case Cmd.AddFile: AddPicked(folders: false); break;
-            case Cmd.Exit: Exit(); break;
+            case Cmd.Exit: Exit("the tray menu"); break;
             case Cmd.EdgeBottom: _config.Edge = DockEdge.Bottom; ApplyGeometrySettings(); break;
             case Cmd.EdgeLeft: _config.Edge = DockEdge.Left; ApplyGeometrySettings(); break;
             case Cmd.EdgeRight: _config.Edge = DockEdge.Right; ApplyGeometrySettings(); break;
@@ -2798,11 +2798,13 @@ internal sealed class DockApp : IDisposable
         _pump.RequestFrame();
     }
 
-    private void Exit()
+    private void Exit(string why = "the message loop ended")
     {
         if (_exitRequested) return;
         _exitRequested = true;
-        Log.Info("exiting");
+        // The reason is written because the dock once went away at 11:30 with nothing but this line (2026-12-23):
+        // a tray exit, a close request from outside and a finished message loop look the same without it.
+        Log.Info($"exiting ({why})");
         // Every step on its own, and the dock's own window last and in any case. A step that throws must not leave
         // the process alive without its tray icon and its edge strip (2026-12-22 morning: a dock lost its strip and
         // kept running with no way to call it in and no way to start a second one; the log that would have said
