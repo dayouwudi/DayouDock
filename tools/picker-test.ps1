@@ -94,7 +94,8 @@ try {
     $ready = $false
     $sw.Restart()
     while ($sw.ElapsedMilliseconds -lt 20000) {
-        if (@(Select-String -Path $log -Pattern 'ready in').Count -ge 2) { $ready = $true; break }
+        # The dock keeps the previous run's log as log.previous.txt and starts a fresh log.txt: the new run's line is the only one.
+        if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'ready in' -Quiet)) { $ready = $true; break }
         Start-Sleep -Milliseconds 50
     }
     "dock restarted: $ready"
