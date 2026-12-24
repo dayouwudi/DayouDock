@@ -20,7 +20,7 @@ Windows 上的 macOS 风格桌面：玻璃程序坞、自己的桌面（盖住 W
 
 - **空闲 CPU ≈ 0。** 安静的时候没有定时器、没有唤醒。动画只在动的时候跑（`Dock/FramePump.cs`）；卡片每分钟看一次；要等一会儿的事用一次性定时器，用完就停；热路径不写日志。
 - **内存小。** 提交内存约 20–35 MB（12-20 在 125% 缩放、小壁纸下量的；12-21 在 200% 缩放、4K 壁纸下实测 82–86 MB，GC 堆只有 0.6 MB，其余是壁纸、桌面窗口、玻璃底图这几张位图，见 DEVLOG 12-21 下午；12-23 用 `tools\mem-map.ps1 -ProcessId` 量刚启动的实例：提交私有 88 MB、475 块里最大一块 4 MB，没有单个大分配，和上面同量级——跑了两天的实例到 147 MB 的情况没复现）。位图用完就放；面板关闭之后、系统事件（锁屏、通知、电源、显示变化）之后整理一次内存；不留常驻的大图。
-- **不抢焦点。** 从不从正在使用的窗口那里拿键盘焦点。除了“添加应用”面板的搜索框（点进去才拿，点到别处就还回去），别的窗口都不激活；自己的桌面只在焦点没有窗口要的时候才接过来。
+- **不抢焦点。** 从不从正在使用的窗口那里拿键盘焦点。只有两个搜索框例外：“添加应用”面板的那个（点进去才拿，点到别处就还回去）和“文件”面板的那个（面板打开时拿一次，面板关掉时还回去）；别的窗口都不激活；自己的桌面只在焦点没有窗口要的时候才接过来。
 - **不装全局钩子，不替换外壳。** 不往别的进程里注入代码（监听运行中的应用用的是进程外的 WinEvent 钩子，见 `Items/RunningApps.cs`），不动 explorer.exe。
 - **不联网。** 代码里没有任何网络调用，没有更新检查。
 - **单进程、一个托盘图标。** 已经在运行时再启动一次，只是让程序坞跳出来（`Program.cs` 里的互斥量）。
@@ -41,9 +41,12 @@ src/DayouDock/
   Dock/FramePump.cs       动画的节拍：跟着垂直同步，停下来时线程睡着、不占 CPU
   Dock/AppPicker.cs       应用面板，三种模式：添加应用 / 更多应用 / 运行中的应用
   Dock/SearchBox.cs       面板顶部的搜索框：一个独立的小窗口，里面是 Windows 自己的编辑框
+  Dock/DockSheets.cs      程序坞上固定的几个“面板”入口（现在只有“文件”）和它们的图标
+  Dock/FileSheet.cs       文件面板：分类标签、文件列表、打字即筛；文件夹在后台线程里读（Items/FileIndex.cs）
   Dock/EdgeStrip.cs       贴着屏幕底边、在程序坞正下方的一条感应带：平时什么也看不见，鼠标贴上去停一下程序坞就出来；程序坞为指针露着时带子一直长到程序坞底下；程序坞自己露着时它也在，只盖住任务栏的缝（除了“总是显示”模式，它一直在）；Windows 任务栏出来时它让开，任务栏停回去再回来
   Items/InstalledApps.cs  开始菜单里的全部应用；AppOrder：按拼音排序、归到首字母
-  Items/ItemInfo.cs       一个可启动的东西（程序、快捷方式、文件夹、文件、网址）怎么解析；系统自带的选文件、选图标对话框
+  Items/ItemInfo.cs       一个可启动的东西（程序、快捷方式、文件夹、文件、网址）怎么解析；系统自带的选文件、选文件夹、选图标对话框
+  Items/FileIndex.cs      文件面板的清单：一个条目是什么、按扩展名分类型、后台线程把几个文件夹走一遍
   Items/RunningApps.cs    运行中的应用和它们的窗口；一张“哪个进程是谁启动的”的表
   Items/SpriteCache.cs    一个图标在各个尺寸上的现成位图
   Native/Win32.cs         P/Invoke：窗口和消息、WM / WM_APP 常量、分层窗口、启动程序、托盘
@@ -115,6 +118,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 | `tie-test` | 启动器（批处理）带起来的窗口归到启动器的图标下：学到（这台机的默认终端是 Windows Terminal，承载批处理的那扇终端窗口也归进去）、再点切换而不是再开一个、菜单里忘掉、忘掉后再点开第二份 | 开一个字符映射表，测完关掉 |
 | `hidden-test` | 程序在跑、窗口却藏着（关到托盘去了）：点图标把那扇窗显示出来、不开第二份；再点一次还原最小化的它；程序退出后再点照旧启动 | 开一个字符映射表，测完关掉 |
 | `picker-test` | “添加应用”面板：点击固定、搜索、字母跳转、关闭 | 面板在屏幕上出现几秒 |
+| `files-test` | 文件面板：入口自己站到程序坞最左边、按真实缩放点第一个图标面板出来、Esc 关闭；第一次打开先 `still reading` 再 `read all folders`、4 个标签；列表的 ↓；搜索框 `zzzzq` / `desktop` / 清空；点标签、21 秒后回到“全部”在背后重读而旧列表还在；再打开立刻完整；右键空白处关闭；搜索框拿着焦点时指针离开也不关、Esc 才关；日志没有 WARN / ERROR | 面板在屏幕上出现约一分钟 |
 | `config-backup-test` | 配置读不出来、丢失时从备份恢复 | 面板在屏幕上出现几秒 |
 | `crowd-test` | 程序坞放满：图标缩小、收进溢出入口、再长回去 | 开十个小的 Windows 工具窗口，测完关掉 |
 | `clock-test` | 世界时钟 | 把一个小窗口最大化到卡片上一小会儿 |
@@ -148,6 +152,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-all-tests.ps1 -Alw
 | `--preview <前缀> [悬停的图标序号] [多几个运行中的应用] [drag=clock:380,80] [hover=calendar:120,90]` | 在屏幕外把程序坞、桌面和卡片画一遍，存成以前缀开头的 png |
 | `--picker-preview <前缀> [滚动几行] [多几个运行中的应用] [find=out]`，`--more-preview`，`--running-preview` | 三种面板的预览，参数相同 |
 | `--snapshot <前缀>`，`--psnapshot <前缀>`，`--esnapshot <前缀>` | 向运行中的程序坞、面板、贴边的感应带要一张它此刻画面的图（感应带的那张会在日志里写明窗口位置、指针在不在里面、是否在等停留） |
+| `--fsnapshot <前缀>` | 向运行中的文件面板要一张图；日志那一行带着每个标签的矩形（`tab rects … plus x,y,w,h`），测试按它点标签 |
 | `--poke <动作>…` | 向运行中的程序坞发合成的鼠标、键盘消息，动作依次执行 |
 | `--apps <输出文件> [图标尺寸]` | 导出开始菜单的应用清单，以及每个条目解析、读图标各花了多久 |
 | `--icon <目标> <尺寸> <输出.png>` | 看系统给某个条目的图标原图；目标写 `hwnd:<窗口句柄>` 就是那个窗口自己的图标 |
@@ -172,10 +177,12 @@ place:clock / place:calendar                                         卡片放�
 kmove / kclick / kleave:x,y                                             日历卡片
 pmove / pdown / pup / prclick / pleave:x,y   pwheel:<滚动量>   psnap:<前缀>   面板
 ptype:<文字>  pletter:<字母>                                             面板的搜索框、字母条
+files  fsnap:<前缀>  fkey:down/up/enter/esc  ftype:<文字>                  文件面板：打开、要图、列表的键、搜索框里的字
+fmove / fdown / fup / frclick / fleave:x,y  fwheel:<滚轮量，一格 120>        文件面板的鼠标（面板要开着）
 dclick / drclick:x,y                                                    自己的桌面（屏幕坐标）
 ```
 
-窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；两张卡片同类、标题 `DayouDock.clock` / `DayouDock.calendar`（小写，`WidgetWindow.Name`）；搜索框是类 `DayouDock.Search`；自己的桌面是类 `DayouDock.Desktop`；贴边的感应带同类 `DayouDock.LayeredWindow`、标题 `DayouDock.Edge`（除“总是显示”外一直存在；窗口和它的图都看不见，只有指针碰得到）。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
+窗口（`FindWindow` 用）：程序坞是类 `DayouDock.LayeredWindow`、标题 `DayouDock`；面板同类、标题 `DayouDock.Picker`；文件面板同类、标题 `DayouDock.Files`；两张卡片同类、标题 `DayouDock.clock` / `DayouDock.calendar`（小写，`WidgetWindow.Name`）；搜索框是类 `DayouDock.Search`；自己的桌面是类 `DayouDock.Desktop`；贴边的感应带同类 `DayouDock.LayeredWindow`、标题 `DayouDock.Edge`（除“总是显示”外一直存在；窗口和它的图都看不见，只有指针碰得到）。自己加开发辅助时：新的动作写进 `Diagnostics.cs`，新的命令写进 `Program.cs`，新的消息从 `WM_APP` 的下一个号码起。
 
 ## 一次改动的流程
 
@@ -247,3 +254,7 @@ dclick / drclick:x,y                                                    自己�
 - **多窗口的应用，点图标切到哪个窗口不能只看“最后到过前台”**：Teams 的会议小窗（还原后 292×255）在会议里到过一次前台，之后点 Teams 出来的永远是它，主窗口一直在后面（用户以为 Teams 没显示）。`DockApp.WindowsNewestFirst` 先把还原面积不到最大窗口四分之一的窗口降到后面，再按最后到过前台、再按面积排；切换时 `SetForegroundWindow` 常常不被认（只有前台进程能随便改前台），要像 `BringToFront` 那样借自己的输入队列（`AttachThreadInput`）再 `BringWindowToTop`，并把它写进日志。
 - **后台程序闪任务栏按钮，会把自动隐藏的任务栏叫出来，之后它就不缩回去了**（2026-12-22 上午用户：“特别是 Teams 全屏下，Windows 任务栏被唤醒之后不会自动隐藏，除非我切换应用之后才能隐藏”）。日志里对得上：WeChat `attention requested`（程序自己没有别的窗口在前）↔ `taskbar -> out … strip aside`，一停就是 101 秒、甚至 3.5 分钟，期间指针在屏幕中间、前台窗口一直没变；任务栏只在前台换成别的窗口时才缩回。任务栏露着时把自动隐藏关了再打开（`ABM_SETSTATE`）也没用。实验（一个普通窗口用 `FlashWindowEx` 闪）：让闪的窗口**不可见再放回来**任务栏就缩回——`FLASHW_STOP` 停闪、再闪一次、活 0.8 秒的哑按钮、`WS_EX_TOOLWINDOW`、`SetWindowPos` 隐藏、`ABM_SETSTATE` 都不行；只藏别的窗口也不行，**必须藏到那个闪的窗口**。现在 `DockApp.FollowTheTaskbar`：任务栏出来、指针不在任务栏上、前台 3 秒没变（一次性定时器，启动/解锁 30 秒内不碰）→ `EndTheFlashing`：只对**闪过的那几扇窗口**（见下）`FLASHW_STOP`，除了前台窗口把它们 `SW_HIDE`，50 ms 后 `SW_SHOWNOACTIVATE` 放回（尺寸、位置、Z 序、激活都不变）；任务栏通常在 0.3–1 秒内缩回。日志：`button flashes: “微信”`（每扇窗口一行，去重）、`taskbar out for 3 s with the pointer away; N window(s) flashed: “微信”; hid 1`、`showed 1 windows again`、然后 `taskbar -> parked`。12-23 之前两天每次都藏全部可见窗口（74 次，开始菜单在前时无一幸免），12-23 按审核意见改成只藏闪过的；实测 12-22 13:14:44（真实应用）放回后 0.3 秒缩回，12-23 11:17–11:19 真微信三次都是 hid 1、0.9 秒回去。**哪扇窗口闪过靠外壳钩子 `HSHELL_FLASH`**（`RegisterWindowMessageW("SHELLHOOK")` + `RegisterShellHookWindow`，别的进程闪也收得到）：这台 26300 上消息的 `wParam` 是 **0x8006**（SDK 头文件写 0x8000，照头文件写永远对不上），`lParam` 是闪的窗口句柄；收到就记进 `_flashed`，任务栏停回去时清空。任务栏出来过而没有窗口闪过（Win 键开开始菜单、点开始按钮），日志写 `… no button flashed since it came out, leaving it`，程序坞不动手。**做这类实验的窗口不能带 `WS_EX_NOACTIVATE`**（程序坞不把它算作应用窗口，藏不到它），而且**同一时刻只能有一个窗口在闪**——早先两轮“藏了 16 个窗口任务栏也不缩”全是测试窗口自己造成的（带 NOACTIVATE 的那个先闪过一次，任务栏记着的是它）。**测试里的闪窗要建在自己的线程上、带消息循环**：在 PowerShell 线程上建的窗口闪了没反应——不开消息循环、或只泵 400 ms，任务栏不出来、程序坞也收不到 HSHELL_FLASH；泵 2.5 秒（含 `TranslateMessage` / `DispatchMessage`）才行（真实程序一直在泵，所以没事）。试过没用的：`WS_EX_NOACTIVATE`、标题长短、在闪的进程里注册外壳钩子、只 `PeekMessage` 不分发。`edge-test` 的 `MakeFlashing` 起一个线程泵 2.5 秒再闪、一直泵到 `StopFlashing`（线程自己销毁窗口），第 9 步测“只闪一个普通窗口 → 3 秒后程序坞停闪、只藏那一扇、放回 → 任务栏缩回，窗口还在”，第 10 步测“Win 键开开始菜单 → 任务栏出来、4.5 秒后还露着、没藏任何窗口、日志有 leaving it”。还没弄清的：Windows 为什么认着一个已经被停掉的闪不放任务栏走（怀疑是任务栏按钮的“闪过”标记没清）。
 - **程序在跑、窗口却藏着（关到托盘去了），点图标不能再启动一份**（2026-12-23 早上用户：“dock bar 上的微信有的是点击它不启动已经运行的微信，而是去重新打开一个新的微信登录页面”）。日志：`click on 'Weixin'` → `launch of 'Weixin' (…\Weixin.exe): ok=True, process 56360`，两秒后又一次——微信关到托盘是把主窗口 `SW_HIDE`，程序坞只收可见窗口，图标就没有窗口，`ActivateOrLaunch` 走了启动；微信 4 支持多账号，第二份启动开的就是新登录页。现在 `RunningApps.HiddenMainWindow(key)` 在启动前找同一程序藏着的窗口（同一套测试：别的进程、类不在隐藏名单、无工具/不激活样式、无 owner；加上必须是隐藏或 cloak 的、有标题；商店应用的框架 `ApplicationFrameWindow` 不算），面积最大的那扇交给 `BringToFront`（它现在先 `SW_SHOW` 再要前台）。微信的其余隐藏窗口全是没标题的消息窗口 / 有 owner / 工具窗口，挑到的只会是主窗口。日志：`'微信' shows no window but keeps one hidden; showing 1052298 ("微信") instead of starting again`，`switch to window` 一行多了 `was hidden True`。`hidden-test` 测“藏起来 → 点 → 显示、不开第二份；最小化再点 → 还原；退出后点 → 启动”。没在真微信上验证过（不能替用户关他的微信），等用户自己试。
+- **`LayeredWindow.Close()` 之后要再要一帧**（2026-12-24，文件面板）：关闭是淡出，淡出由 `FramePump` 一帧一帧推；`Close()` 里把 `_closing` 置了、起了一次性定时器，但没有谁再要帧，面板就一直停在屏幕上（测试里 30 秒不消失，直到指针动了才有下一帧）。面板自己的 `Close()` 末尾一定 `_pump.RequestFrame()`；凡是“改了状态等动画收尾”的地方都一样。
+- **日志每次启动都轮转**：`Log` 在启动时把上次的 `log.txt` 改名成 `log.previous.txt`，新日志从空文件开始——测试里“重启后等第二行 `ready in`”的写法永远等不到（新日志只有一行），而且改名的那一刻文件可能一瞬间不存在。改成 `if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'ready in' -Quiet))`，再等这次启动之后的那一行。
+- **选文件 / 选文件夹的系统对话框只有一份，在 `ItemResolver` 里**：`ItemResolver.PickItem(nint parentWindow, PickFor what)`（`enum PickFor { Item, Folder, Picture }`）和 `ItemResolver.PickFolders(nint parentWindow, string title)`（多选）。都是静态的，面板里直接用，不要再包一次 `IFileOpenDialog`。
+- **`run-all-tests.ps1` 把以时间戳开头的行只写进 `tools\out\<test>.txt`**（`tools\run-all-tests.ps1:47`，`-notmatch '^\d\d:\d\d:\d\d'`）：测试末尾整段倒日志，屏幕上一行都看不到，去 `tools\out\files-test.txt` 这类文件里看。不是测试没打印。
