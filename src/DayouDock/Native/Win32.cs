@@ -180,6 +180,7 @@ internal static class WM_APP
     public const uint PickerSearch = 0x8014;   // what the app sheet is to look for, as if typed in its search field (development aid)
     public const uint PickerLetter = 0x8015;   // a letter of the app sheet's index to jump to (development aid)
     public const uint ListItems = 0x8016;     // write what the dock shows right now, item by item and window by window, to the log (development aid)
+    public const uint DesktopHandover = 0x8017; // a desktop window holds the focus: hand it on to the Windows desktop
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>

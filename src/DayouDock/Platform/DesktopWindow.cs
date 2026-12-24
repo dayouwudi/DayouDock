@@ -13,7 +13,8 @@ namespace DayouDock.Platform;
 /// One monitor's own desktop: an ordinary window painted with the wallpaper, kept right above the Windows desktop
 /// (and so over its icons) and below every other window. It gets no taskbar button and does not minimize. A click on
 /// it takes the focus from no window; it holds the focus only when Windows hands it over, as it does when the last
-/// other window was minimized or closed (see the note at the window's creation).
+/// other window was minimized or closed (see the note at the window's creation), and hands it straight on to the
+/// Windows desktop (see HandTheFocusOn).
 /// </summary>
 internal sealed unsafe class DesktopWindow : IDisposable
 {
@@ -25,6 +26,11 @@ internal sealed unsafe class DesktopWindow : IDisposable
     private const nint ReleaseTimer = 1;
     private const nint FocusTimer = 2;   // one shot: look again whether the focus is free yet
     private int _focusTries;             // looks so far while a window is on its way down
+    private const nint HandoverTimer = 3;   // one shot: did the taskbar stay in with the Windows desktop holding the focus?
+    private const int HandoverCheckMs = 1500;
+    // False once the Windows desktop proved unable to keep the taskbar in while holding the focus: from then on this
+    // window keeps the focus, as it did before the handover existed (2026-12-24).
+    private static bool s_shellHoldsTheFocus = true;
 
     private static readonly WndProcDelegate s_wndProc = WindowProc;   // rooted: the window class holds a raw pointer to it
     private static readonly uint s_taskbarCreated = Win32.RegisterWindowMessageW("TaskbarCreated");
@@ -61,9 +67,10 @@ internal sealed unsafe class DesktopWindow : IDisposable
         _self = GCHandle.Alloc(this);
         // Not "no activate": when the last other window is minimized or closed, Windows looks for the next window to
         // hand the focus to, and a desktop that refuses it is skipped. Windows then gives the focus to its taskbar,
-        // which comes out and, holding the focus, never goes back in. This window may take the focus instead, as the
-        // Windows desktop does; then the taskbar stays where it was. A click on it still activates nothing
-        // (WM_MOUSEACTIVATE below).
+        // which comes out and, holding the focus, never goes back in. This window takes the focus instead, so that
+        // the taskbar stays where it was, and at once hands it on to the Windows desktop (HandTheFocusOn), which
+        // keeps the taskbar in as well and, being the shell, lets what the user opens come to the front. A click on
+        // this window still activates nothing (WM_MOUSEACTIVATE below).
         Handle = Win32.CreateWindowExW(Win32.WS_EX_TOOLWINDOW, ClassName, ClassName, Win32.WS_POPUP,
             Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height, 0, 0, s_instance, GCHandle.ToIntPtr(_self));
         if (Handle == 0)
@@ -294,6 +301,43 @@ internal sealed unsafe class DesktopWindow : IDisposable
         Log.Info($"own desktop: asked for the free focus: {taken} (request granted: {granted}; input shared with the thread that held it: {attached})");
     }
 
+    /// <summary>
+    /// Hands the focus on to the Windows desktop, which is how it is without this program: the shell is then the
+    /// process in front, and a window that Windows opens on the user's behalf — Task Manager, Snagit's editor, an
+    /// Explorer window — is allowed to come to the front. While this window holds the focus, no other process is
+    /// (2026-12-24: each of those opened behind it and flashed instead, every time right after the last window had
+    /// gone away). The taskbar stays in with the Windows desktop holding the focus, as it always did without this
+    /// program; should it come out for it instead, the focus is taken back and never handed on again in this run.
+    /// Called outside <see cref="TakeTheFocus"/>, from a message: the handover must not happen in the middle of that.
+    /// </summary>
+    private void HandTheFocusOn()
+    {
+        if (!s_shellHoldsTheFocus) return;
+        nint shell = Win32.GetShellWindow();
+        bool given = shell != 0 && Win32.SetForegroundWindow(shell) && Win32.GetForegroundWindow() == shell;
+        Log.Info($"own desktop: handed the focus on to the Windows desktop: {given}");
+        if (!given) return;
+        // The Windows desktop must not have been raised over this one by that.
+        if (!IsAboveShell())
+        {
+            AssertOrder();
+            Log.Warn($"own desktop: the Windows desktop came up over this one when it took the focus; put back: {IsAboveShell()}");
+        }
+        Win32.SetTimer(Handle, HandoverTimer, HandoverCheckMs, 0);
+    }
+
+    /// <summary>Looks, a moment after the handover, whether the taskbar is still in; if it came out for the Windows desktop, this window takes the focus back.</summary>
+    private void CheckTheHandover()
+    {
+        if (!s_shellHoldsTheFocus || !Taskbar.AutoHides()) return;
+        Win32.GetCursorPos(out POINT p);
+        bool showing = Taskbar.IsShowing(Bounds) == true && !Taskbar.Contains(new Point(p.X, p.Y)) && p.Y < Bounds.Bottom - 10;
+        if (!showing) return;
+        s_shellHoldsTheFocus = false;
+        Log.Warn("own desktop: the taskbar came out for the Windows desktop; the focus is taken back and kept from now on");
+        TakeTheFocus();
+    }
+
     /// <summary>Whether no window that shows holds the focus: none, the taskbar, or one that was minimized.</summary>
     private static bool FocusIsFree()
     {
@@ -328,6 +372,7 @@ internal sealed unsafe class DesktopWindow : IDisposable
             case WM.MOUSEACTIVATE: return Win32.MA_NOACTIVATE;   // a click on the desktop must not take the focus from a window
             case WM.ACTIVATE when wParam != 0:
                 Log.Info("own desktop: Windows handed it the focus (no other window is left in front)");
+                Win32.PostMessageW(Handle, WM_APP.DesktopHandover, 0, 0);
                 return 0;
             case WM.RBUTTONUP:
                 Point p = LayeredWindow.MousePoint(lParam);
@@ -347,12 +392,20 @@ internal sealed unsafe class DesktopWindow : IDisposable
             case WM_APP.DesktopFocus:
                 AskForTheFocus();
                 return 0;
+            case WM_APP.DesktopHandover:
+                HandTheFocusOn();
+                return 0;
             case WM.TIMER when wParam == FocusTimer:
                 AskForTheFocus();   // the window that is being minimized: is the focus free yet?
+                return 0;
+            case WM.TIMER when wParam == HandoverTimer:
+                Win32.KillTimer(Handle, HandoverTimer);
+                CheckTheHandover();
                 return 0;
             case WM.DESTROY:
                 Visible = false;
                 _shown = false;
+                Win32.KillTimer(Handle, HandoverTimer);
                 DropPicture();
                 return 0;
         }
