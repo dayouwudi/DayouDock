@@ -181,6 +181,11 @@ internal static class WM_APP
     public const uint PickerLetter = 0x8015;   // a letter of the app sheet's index to jump to (development aid)
     public const uint ListItems = 0x8016;     // write what the dock shows right now, item by item and window by window, to the log (development aid)
     public const uint DesktopHandover = 0x8017; // a desktop window holds the focus: hand it on to the Windows desktop
+    public const uint FilesEntries = 0x8018;    // entries of a scan of the files sheet, as they were found
+    public const uint FilesDone = 0x8019;       // the scan of the files sheet has been through every folder
+    public const uint ShowFiles = 0x801A;       // open the files sheet (development aid)
+    public const uint FilesSnapshot = 0x801B;   // save a picture of the files sheet (development aid)
+    public const uint FilesKey = 0x801C;        // a key pressed in the files sheet's list (development aid)
 }
 
 /// <summary>The handful of Win32 entry points DayouDock uses. Everything else stays managed.</summary>

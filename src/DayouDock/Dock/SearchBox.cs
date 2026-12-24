@@ -48,12 +48,15 @@ internal sealed unsafe class SearchBox : IDisposable
     public event Action? PointerOver, PointerLeft;
     /// <summary>The wheel turned over the field: the list behind it is to scroll.</summary>
     public event Action<int>? Wheel;
+    /// <summary>Up (-1) or Down (+1) was pressed: the list behind the field is to move its highlight. Only sheets that asked for it wire this.</summary>
+    public event Action<int>? Arrow;
     /// <summary>The keyboard focus went elsewhere.</summary>
     public event Action? FocusLeft;
 
     public nint Handle => _window;
     public bool Visible { get; private set; }
     public bool Focused => _focused;
+    private bool _withMagnifier = true;
 
     public SearchBox() => _editProc = EditProc;
 
@@ -77,11 +80,12 @@ internal sealed unsafe class SearchBox : IDisposable
     }
 
     /// <summary>Shows the field over <paramref name="bounds"/> (screen pixels), right above the sheet's window in the order of windows.</summary>
-    public void Show(Rectangle bounds, nint sheet, Font font, Font quietFont, SearchColours colours, float cornerRadiusDip, float dpi)
+    public void Show(Rectangle bounds, nint sheet, Font font, Font quietFont, SearchColours colours, float cornerRadiusDip, float dpi, bool withMagnifier = true)
     {
         EnsureCreated();
         _sheet = sheet;
         _dpi = dpi;
+        _withMagnifier = withMagnifier;
         _text = colours.Text;
         _back = colours.Back;
         _border = colours.Border;
@@ -93,7 +97,7 @@ internal sealed unsafe class SearchBox : IDisposable
         Win32.SendMessageW(_edit, Win32.WM_SETFONT, _font, 1);
         Win32.SendMessageW(_edit, Win32.EM_SETMARGINS, 3, 0);
         _size = bounds.Size;
-        _glyphW = (int)MathF.Round(30 * dpi);
+        _glyphW = (int)MathF.Round((withMagnifier ? 30 : 12) * dpi);
         _padRight = (int)MathF.Round(10 * dpi);
         Win32.SetWindowPos(_window, Win32.HWND_TOPMOST, bounds.X, bounds.Y, bounds.Width, bounds.Height, Win32.SWP_NOACTIVATE);
         // Rounded corners: what lies outside the region is not part of the window. From here on the region belongs to Windows.
@@ -131,6 +135,44 @@ internal sealed unsafe class SearchBox : IDisposable
 
     /// <summary>The sheet is gone: the text does not stay for the next time.</summary>
     public void Reset() => Text = "";
+
+    /// <summary>Selects all that is in the field, so that the next thing typed replaces it.</summary>
+    public void SelectAll()
+    {
+        if (_edit != 0) Win32.SendMessageW(_edit, Win32.EM_SETSEL, 0, -1);
+    }
+
+    /// <summary>
+    /// Takes the keyboard focus for the field, as a click into it would. Only for a sheet the user just clicked to
+    /// open: Windows lets the process that received the last input put a window of its own in front, and nothing
+    /// else. When it is refused the field stays as it is, and a click into it does the job.
+    /// </summary>
+    public void TakeFocus()
+    {
+        if (_window == 0 || _edit == 0) return;
+        bool granted = Win32.SetForegroundWindow(_window);
+        bool inFront = Win32.GetForegroundWindow() == _window;
+        bool attached = false;
+        if (!inFront)
+        {
+            // The other way round, as the dock brings an app's window in front: share the input state of the
+            // window that has the focus now, which Windows does allow to hand the focus on.
+            nint theirsWindow = Win32.GetForegroundWindow();
+            uint ours = Win32.GetCurrentThreadId();
+            uint theirs = theirsWindow == 0 ? 0 : Win32.GetWindowThreadProcessId(theirsWindow, out _);
+            attached = theirs != 0 && theirs != ours && Win32.AttachThreadInput(ours, theirs, true);
+            try
+            {
+                Win32.BringWindowToTop(_window);
+                granted |= Win32.SetForegroundWindow(_window);
+                inFront = Win32.GetForegroundWindow() == _window;
+                if (!inFront) Win32.SetActiveWindow(_window);
+            }
+            finally { if (attached) Win32.AttachThreadInput(ours, theirs, false); }
+        }
+        Win32.SetFocus(_edit);
+        Log.Info($"search field: focus taken, request granted {granted}, in front {inFront}, input shared {attached}, focused {_focused}");
+    }
 
     private void Recolour()
     {
@@ -242,10 +284,11 @@ internal sealed unsafe class SearchBox : IDisposable
             Win32.FillRect(dc, ref inside, _brush);
             using var g = Graphics.FromHdc(dc);
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            // A magnifier, at the left.
+            // A magnifier, at the left (the files sheet has none: its field is the whole header, and says what it is for).
             float r = 4.2f * _dpi, cx = 14 * _dpi, cy = _size.Height / 2f;
-            using (var pen = new Pen(_quiet, MathF.Max(1.4f, 1.5f * _dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            if (_withMagnifier)
             {
+                using var pen = new Pen(_quiet, MathF.Max(1.4f, 1.5f * _dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
                 g.DrawEllipse(pen, cx - r, cy - r, 2 * r, 2 * r);
                 g.DrawLine(pen, cx + r * 0.72f, cy + r * 0.72f, cx + r * 1.8f, cy + r * 1.8f);
             }
@@ -279,6 +322,12 @@ internal sealed unsafe class SearchBox : IDisposable
                 return 0;
             case WM.KEYDOWN when wParam == Win32.VK_ESCAPE:
                 Escape?.Invoke();
+                return 0;
+            case WM.KEYDOWN when wParam == Win32.VK_UP && Arrow is not null:
+                Arrow.Invoke(-1);
+                return 0;
+            case WM.KEYDOWN when wParam == Win32.VK_DOWN && Arrow is not null:
+                Arrow.Invoke(1);
                 return 0;
             case WM.CHAR when (Win32.GetKeyState(Win32.VK_CONTROL) & 0x8000) != 0:
                 switch ((char)wParam)

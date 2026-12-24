@@ -86,6 +86,33 @@ public sealed class PinnedItem
     public List<string> AlsoKnownAs { get; set; } = new();
 }
 
+/// <summary>
+/// One tab of the files sheet: a name and the folders whose contents (recursively) the tab lists. The folders are
+/// full paths; a folder that has gone (a unplugged drive, a renamed directory) is simply skipped until it is back.
+/// </summary>
+public sealed class FileCategory
+{
+    public string Name { get; set; } = "";
+
+    public List<string> Folders { get; set; } = new();
+}
+
+public sealed class FilesSettings
+{
+    /// <summary>
+    /// The tabs of the files sheet, in the order they are shown. Empty in a configuration that never changed them:
+    /// the sheet then shows the desktop, the documents and the downloads, each as a tab of its own.
+    /// </summary>
+    public List<FileCategory> Categories { get; set; } = new();
+
+    /// <summary>
+    /// The dock's "文件" entry was put on the dock (on a first run, or once for a configuration from before the entry
+    /// existed). False only in a configuration that never had it. Once the user took the entry off the dock it stays
+    /// off, whatever this says, because the entry is only ever put there while this is false.
+    /// </summary>
+    public bool EntryAdded { get; set; }
+}
+
 public sealed partial class AppConfig
 {
     public int Version { get; set; } = 1;
@@ -102,6 +129,7 @@ public sealed partial class AppConfig
     public DesktopSettings Desktop { get; set; } = new();
     public WorldClockSettings WorldClock { get; set; } = new();
     public CalendarSettings Calendar { get; set; } = new();
+    public FilesSettings Files { get; set; } = new();
     /// <summary>The Windows taskbar hides until the pointer touches the bottom edge of the screen, leaving the screen to the dock.</summary>
     public bool HideTaskbar { get; set; } = true;
 

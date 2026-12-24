@@ -138,3 +138,11 @@ internal interface IFileOpenDialog
     void GetResults(out nint items);
     void GetSelectedItems(out nint items);
 }
+
+/// <summary>What a multi-select file dialog hands back. Only the three members the files sheet needs are declared.</summary>
+[ComImport, Guid("B63C76E3-27BC-473F-A42B-40F4D26A7891"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IShellItemArray
+{
+    [PreserveSig] int GetCount(out uint count);
+    [PreserveSig] int GetItemAt(uint index, out IShellItem item);
+}

@@ -27,6 +27,7 @@ internal enum Cmd : uint
     DesktopWallpaper, DesktopFitFill, DesktopFitFit, DesktopFitStretch, DesktopFitCenter, DesktopUseWindows,
     DesktopFolder, DesktopDisplaySettings, DesktopPersonalize, DesktopToggle,
     HideTaskbar,
+    Files,
     ClockToggle, ClockNight,
     ClockBackToDefault,
     CalendarToggle, CalendarBackToDefault,
@@ -36,6 +37,8 @@ internal enum Cmd : uint
     ItemTieBase = 2000,
     /// <summary>From here on: the n-th window of the app in the "switch to window…" submenu of an app with several windows (see <see cref="_windowMenu"/>).</summary>
     ItemWindowBase = 3000,
+    /// <summary>From here on: the menu of the files sheet (see FileSheet). The sheet carries them out itself; the dock never sees them.</summary>
+    FileCmdBase = 4000,
 }
 
 /// <summary>
@@ -74,6 +77,12 @@ internal sealed class DockApp : IDisposable
     private const int FlashRecheckMs = 1000;
     /// <summary>How long the windows are hidden when the dock makes a flashing taskbar go back (see EndTheFlashing).</summary>
     private const int FlashHideMs = 50;
+    /// <summary>Once the windows are back and the taskbar did not go in, the dock looks again this long later: it usually slides back within a second.</summary>
+    private const int FlashRetryMs = 3000;
+    /// <summary>How many times in a row the dock hides the flashing windows for one taskbar episode before it gives up until the next flash.</summary>
+    private const int MaxParkTriesInARow = 3;
+    /// <summary>The ceiling per episode (the taskbar out until it parks), so that a window that keeps flashing cannot have its window hidden every few seconds all evening.</summary>
+    private const int MaxParkTriesPerEpisode = 12;
 
     private readonly AppConfig _config;
     private bool _welcomePending;   // shown once, with the first trim; later trims (after the app sheet closed) say nothing
@@ -124,6 +133,7 @@ internal sealed class DockApp : IDisposable
     private TrayIcon? _tray;
     private EdgeStrip? _edge;        // the strip along the screen's edge that calls the dock in while it is in or out for the pointer
     private AppPicker? _picker;
+    private FileSheet? _files;        // the files sheet, made the first time the "文件" entry is used
     private readonly OwnDesktop _desktop;
     private readonly DesktopWidgets _widgets;
     private readonly List<string> _zoneMenu = new();   // the time zones the menu that is up lists, in its order
@@ -192,6 +202,9 @@ internal sealed class DockApp : IDisposable
         Thread firstScan = _running.StartBackgroundScan();
 
         double tItems = Log.MsSinceStart();
+        // An older configuration gets the files entry now; a first run saves it with the welcome (below). After that
+        // the entry stays off for good once the user took it off.
+        if (PutFilesEntryOnTheDock() && _config.FirstRunDone) _config.Save();
         foreach (PinnedItem pinned in _config.Pinned)
         {
             var info = ItemResolver.Resolve(pinned.Target, pinned.Name);
@@ -393,9 +406,27 @@ internal sealed class DockApp : IDisposable
     /// <summary>Shows a lettered tile at once and queues the real icon: the dock must never wait on the shell.</summary>
     private void PrepareSprites(DockItem item)
     {
+        // The entries to the dock's own sheets (the files sheet) are drawn here and now: there is no icon to fetch.
+        if (DockSheets.IsSheet(item.Info.Target)) { RebuildSprites(item); return; }
         if (item.Sprites.IsEmpty)
             item.Sprites.Build(Placeholder(item.Info.Name), _m.IconBase, _m.IconMax);
         QueueIcon(item);
+    }
+
+    /// <summary>
+    /// The dock's "文件" entry belongs to the dock, as the Finder does on a Mac: it goes to the head of the dock once,
+    /// on a first run or once for a configuration from before it existed, and the configuration remembers that it was
+    /// put there. Once the user took it off it stays off: nothing here puts it back while the file says it was added.
+    /// Whether the configuration changed (so that the caller may save it).
+    /// </summary>
+    private bool PutFilesEntryOnTheDock()
+    {
+        if (_config.Files.EntryAdded) return false;
+        _config.Files.EntryAdded = true;
+        if (_config.Pinned.Any(p => p.Group == AppGroup.Dock && DockSheets.IsSheet(p.Target))) return true;
+        _config.Pinned.Insert(0, new PinnedItem { Target = DockSheets.FilesTarget });
+        Log.Info("files entry: put at the head of the dock");
+        return true;
     }
 
     /// <summary>Sizes changed: refetch real icons (old sprites stay visible meanwhile), redraw placeholders.</summary>
@@ -404,6 +435,7 @@ internal sealed class DockApp : IDisposable
         // The "more apps" icon and the overflow entry are drawn here, not fetched from the shell.
         if (item == _moreEntry) { item.Sprites.Build(MoreGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax); return; }
         if (item == _overflowEntry) { item.Sprites.Build(OverflowGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax); return; }
+        if (DockSheets.IsSheet(item.Info.Target)) { item.Sprites.Build(DockSheets.FilesGlyph(TileBuilder.MasterSize), _m.IconBase, _m.IconMax); return; }
         if (item.HasRealIcon) QueueIcon(item);
         else item.Sprites.Build(Placeholder(item.Info.Name), _m.IconBase, _m.IconMax);
     }
@@ -1010,12 +1042,16 @@ internal sealed class DockApp : IDisposable
                 // A taskbar that came out may have been called by a flashing button rather than the pointer: look
                 // once the grace period is over (see EndTheFlashing).
                 _flashEnded = false;
+                _parkTries = 0;
+                _parkTriesInARow = 0;
+                _parkRetry = false;
                 Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashGraceMs, 0);
             }
             else
             {
                 UpdateEdgeStrip();
                 Win32.KillTimer(_window.Handle, (nint)TimerId.Flash);
+                _parkRetry = false;
                 ShowWhatWasHidden();
                 _flashed.Clear();
             }
@@ -1030,6 +1066,11 @@ internal sealed class DockApp : IDisposable
     private bool _flashEnded;   // the flashing that brought the taskbar out has been dealt with in this episode, see EndTheFlashing
     private readonly List<nint> _flashed = new();   // windows that flashed their button since the taskbar last parked
     private readonly List<nint> _hiddenToPark = new();   // windows hidden by EndTheFlashing, waiting to be shown again
+    private int _parkTries;   // times the flashing windows were hidden since the taskbar came out
+    private int _parkTriesInARow;   // the same since the last new flash
+    private bool _parkRetry;   // the next Flash timer is there to try again because the taskbar stayed out
+    private long _shownAgainAt;   // Environment.TickCount64 when the hidden windows were last shown again
+    private long _lastTryAt;   // Environment.TickCount64 when the windows were last hidden for the taskbar
 
     private void NoteFlash(nint hwnd)
     {
@@ -1038,6 +1079,20 @@ internal sealed class DockApp : IDisposable
         Log.Info($"button flashes: {Describe(hwnd)}");
         _flashed.RemoveAll(h => !Win32.IsWindow(h));
         if (!_flashed.Contains(hwnd)) _flashed.Add(hwnd);
+        // A window that goes on flashing keeps the taskbar out; after the dock has given up on it, a later flash —
+        // not the echo of a window of ours coming back — gets its turn (2026-12-23 evening: one try, then eight
+        // more flashes and a whole evening with the taskbar out). Not more often than every 30 s, so that a window
+        // flashing every second does not have itself hidden every few seconds.
+        long now = Environment.TickCount64;
+        if (_taskbarOut == true && _flashEnded && now - _shownAgainAt > 1000 && now - _lastTryAt >= 30000
+            && _parkTriesInARow >= MaxParkTriesInARow && _parkTries < MaxParkTriesPerEpisode)
+        {
+            _parkTriesInARow = 0;
+            _flashEnded = false;
+            _parkRetry = true;
+            Log.Info("taskbar still out; a button flashed again, trying again in a moment");
+            Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashRetryMs, 0);
+        }
     }
 
     /// <summary>
@@ -1079,7 +1134,13 @@ internal sealed class DockApp : IDisposable
             Taskbar.StopFlashing(hwnd);
             if (Taskbar.HideInPlace(hwnd)) { _hiddenToPark.Add(hwnd); hidden++; }
         }
-        Log.Info($"taskbar out for {FlashGraceMs / 1000} s with the pointer away; {_flashed.Count} window(s) flashed: {string.Join(", ", _flashed.Select(Describe))}; hid {hidden}");
+        _parkTries++;
+        _parkTriesInARow++;
+        _lastTryAt = Environment.TickCount64;
+        string why = _parkTriesInARow == 1
+            ? $"taskbar out for {FlashGraceMs / 1000} s with the pointer away"
+            : $"taskbar still out with the pointer away; trying again ({_parkTriesInARow}/{MaxParkTriesInARow})";
+        Log.Info($"{why}; {_flashed.Count} window(s) flashed: {string.Join(", ", _flashed.Select(Describe))}; hid {hidden}");
         // Shown again a moment later: long enough for the taskbar to see the buttons go, short enough not to be seen.
         if (_hiddenToPark.Count > 0) Win32.SetTimer(_window.Handle, (nint)TimerId.Flash, FlashHideMs, 0);
     }
@@ -1097,6 +1158,7 @@ internal sealed class DockApp : IDisposable
         int shown = 0;
         foreach (nint hwnd in _hiddenToPark) if (Win32.IsWindow(hwnd) && Taskbar.ShowInPlace(hwnd)) shown++;
         _hiddenToPark.Clear();
+        _shownAgainAt = Environment.TickCount64;
         Log.Info($"showed {shown} windows again");
     }
 
@@ -1149,6 +1211,7 @@ internal sealed class DockApp : IDisposable
     {
         if (msg == WM_APP.Frame) { OnFrame(); return 0; }
         if (msg == WM_APP.ShowPicker) { ShowPicker((SheetMode)wParam); return 0; }
+        if (msg == WM_APP.ShowFiles) { ShowFiles(); return 0; }
         // Development aid: the app sheet's search field says this; the sheet goes to this letter of its index.
         if (msg == WM_APP.PickerSearch) { Log.Info(_picker?.TypeSearch(_searchToType) ?? "there is no app sheet"); return 0; }
         if (msg == WM_APP.PickerLetter) { Log.Info(_picker?.JumpToLetter(_letterToJump) ?? "there is no app sheet"); return 0; }
@@ -1340,10 +1403,23 @@ internal sealed class DockApp : IDisposable
         }
         else if (id == (int)TimerId.Flash)
         {
-            // The taskbar has been out since a button flashed: either its grace period is over (see EndTheFlashing),
-            // or the moment for which the windows were hidden has passed.
+            // The taskbar has been out since a button flashed: its grace period is over (see EndTheFlashing), or the
+            // moment for which the windows were hidden has passed, or it is time to try again because it stayed out.
             Win32.KillTimer(hwnd, id);
-            if (_hiddenToPark.Count > 0) ShowWhatWasHidden();
+            if (_hiddenToPark.Count > 0)
+            {
+                ShowWhatWasHidden();
+                if (_taskbarOut == true && _parkTriesInARow < MaxParkTriesInARow)
+                {
+                    _parkRetry = true;
+                    Win32.SetTimer(hwnd, id, FlashRetryMs, 0);
+                }
+            }
+            else if (_parkRetry)
+            {
+                _parkRetry = false;
+                if (_taskbarOut == true) { _flashEnded = false; EndTheFlashing(); }
+            }
             else EndTheFlashing();
         }
         else if (id >= (int)TimerId.LaunchBase)
@@ -1573,6 +1649,7 @@ internal sealed class DockApp : IDisposable
     {
         if (item == _moreEntry) { ShowPicker(SheetMode.More); return; }
         if (item == _overflowEntry) { ShowPicker(SheetMode.Running); return; }
+        if (DockSheets.IsSheet(item.Info.Target)) { ShowFiles(); return; }
         if (!item.HasWindows)
         {
             // An app closed to its tray keeps its main window hidden, and starting the program again would open a
@@ -2510,6 +2587,17 @@ internal sealed class DockApp : IDisposable
         _picker.Show(mode);
     }
 
+    private void ShowFiles()
+    {
+        _files ??= new FileSheet(this);
+        _files.Show();
+    }
+
+    /// <summary>The tabs of the files sheet, as saved. Empty means the sheet shows its defaults and saves nothing until one is changed.</summary>
+    internal List<FileCategory> FileCategories() => _config.Files.Categories;
+
+    internal void SaveFiles() => _config.Save();
+
     /// <summary>Development aid: fills a sheet without showing it on screen and saves what it looks like.</summary>
     internal void PreviewPicker(string prefix, int scrollRows, SheetMode mode = SheetMode.Add, string find = "")
     {
@@ -2522,6 +2610,17 @@ internal sealed class DockApp : IDisposable
         int index = HitTest(client);
         if (index < 0) { ShowTrayMenuAtCursor(); return; }
         DockItem item = _visible[index];
+        if (DockSheets.IsSheet(item.Info.Target))
+        {
+            // An entry to one of the dock's own sheets: open it, keep it or let it go, and the settings. No windows to switch to.
+            using var sheetMenu = new MenuBuilder();
+            sheetMenu.Item(Cmd.ItemOpen, "打开文件面板");
+            if (item.Pinned is not null) sheetMenu.Item(Cmd.ItemUnpin, "从程序坞移除");
+            sheetMenu.Separator();
+            AppendSettings(sheetMenu);
+            RunCommand(sheetMenu.ShowAtCursor(_window.Handle), item);
+            return;
+        }
         if (item == _moreEntry || item == _overflowEntry)
         {
             // The entries to the sheets are not apps: each has a menu of one line, and the settings.
@@ -2544,22 +2643,26 @@ internal sealed class DockApp : IDisposable
     /// </summary>
     private void AppendItemMenu(MenuBuilder menu, DockItem item)
     {
-        menu.Item(Cmd.ItemOpen, item.HasWindows ? "切换到" : "打开");
-        menu.Item(Cmd.ItemNew, "打开新窗口");
-        if (item.HasWindows) menu.Item(Cmd.ItemCloseWindow, "关闭窗口");
-        // Several windows, none in front: a click goes to the newest one; the others are one right-click away.
-        if (item.Windows.Count > 1)
+        bool sheet = DockSheets.IsSheet(item.Info.Target);
+        menu.Item(Cmd.ItemOpen, sheet ? "打开文件面板" : item.HasWindows ? "切换到" : "打开");
+        if (!sheet)
         {
-            _windowMenu.Clear();
-            menu.Submenu("切换到窗口…", sub =>
+            menu.Item(Cmd.ItemNew, "打开新窗口");
+            if (item.HasWindows) menu.Item(Cmd.ItemCloseWindow, "关闭窗口");
+            // Several windows, none in front: a click goes to the newest one; the others are one right-click away.
+            if (item.Windows.Count > 1)
             {
-                foreach (AppWindow window in WindowsNewestFirst(item))
+                _windowMenu.Clear();
+                menu.Submenu("切换到窗口…", sub =>
                 {
-                    string title = window.Title.Trim().Length > 0 ? window.Title : "没有标题的窗口";
-                    sub.Item((Cmd)((int)Cmd.ItemWindowBase + _windowMenu.Count), MenuTitle(title));
-                    _windowMenu.Add(window);
-                }
-            });
+                    foreach (AppWindow window in WindowsNewestFirst(item))
+                    {
+                        string title = window.Title.Trim().Length > 0 ? window.Title : "没有标题的窗口";
+                        sub.Item((Cmd)((int)Cmd.ItemWindowBase + _windowMenu.Count), MenuTitle(title));
+                        _windowMenu.Add(window);
+                    }
+                });
+            }
         }
         menu.Separator();
         if (item.Pinned is not null)
@@ -2614,6 +2717,7 @@ internal sealed class DockApp : IDisposable
         menu.Item(Cmd.AddApp, "添加应用…");
         menu.Item(Cmd.AddFolder, "添加文件夹…");
         menu.Item(Cmd.AddFile, "添加文件或快捷方式…");
+        menu.Item(Cmd.Files, "文件面板…");
         menu.Separator();
         menu.Item(Cmd.DesktopToggle, "显示自己的桌面", isChecked: _config.Desktop.Enabled);
         menu.Item(Cmd.HideTaskbar, "自动隐藏 Windows 任务栏", isChecked: Taskbar.AutoHides());
@@ -2661,6 +2765,7 @@ internal sealed class DockApp : IDisposable
         {
             case Cmd.ShowDock: ShowDockBriefly(); break;
             case Cmd.AddApp: ShowPicker(); break;
+            case Cmd.Files: ShowFiles(); break;
             case Cmd.AddFolder: AddPicked(folders: true); break;
             case Cmd.AddFile: AddPicked(folders: false); break;
             case Cmd.Exit: Exit("the tray menu"); break;
@@ -2817,6 +2922,7 @@ internal sealed class DockApp : IDisposable
             () => _running.Dispose(),
             () => _pump.Dispose(),
             () => _picker?.Dispose(),
+            () => _files?.Dispose(),
             () => _edge?.Dispose(),
             () => _widgets.Dispose(),
             () => _desktop.Dispose(),   // the Windows desktop is showing again from here on

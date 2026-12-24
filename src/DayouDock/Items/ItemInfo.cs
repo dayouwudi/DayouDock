@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text;
+using DayouDock.Dock;
 using DayouDock.Native;
 using Microsoft.Win32;
 
@@ -41,7 +42,7 @@ public enum PickFor { Item, Folder, Picture }
 /// <summary>Turns a pinned target string into launchable, matchable, drawable information.</summary>
 internal static class ItemResolver
 {
-    private const uint FOS_PICKFOLDERS = 0x20, FOS_FORCEFILESYSTEM = 0x40, FOS_PATHMUSTEXIST = 0x800, FOS_FILEMUSTEXIST = 0x1000, FOS_NOCHANGEDIR = 0x8;
+    private const uint FOS_PICKFOLDERS = 0x20, FOS_FORCEFILESYSTEM = 0x40, FOS_PATHMUSTEXIST = 0x800, FOS_FILEMUSTEXIST = 0x1000, FOS_NOCHANGEDIR = 0x8, FOS_ALLOWMULTISELECT = 0x200;
 
     public static ItemInfo? Resolve(string target, string? nameOverride)
     {
@@ -52,6 +53,9 @@ internal static class ItemResolver
 
             if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || t.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 return ResolveUrl(t, nameOverride);
+
+            // The dock's own sheets: no file behind them, the dock draws their icons and opens the sheet on a click.
+            if (DockSheets.IsSheet(t)) return new ItemInfo { Target = t, Name = nameOverride ?? DockSheets.Name(t), Key = t };
 
             bool isShell = t.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) || t.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase)
                         || t.StartsWith("ms-", StringComparison.OrdinalIgnoreCase);
@@ -295,6 +299,48 @@ internal static class ItemResolver
         catch (Exception ex)
         {
             Log.Warn($"file dialog failed: {ex.Message}");
+            return null;
+        }
+        finally { Marshal.ReleaseComObject(dialog); }
+    }
+
+    /// <summary>
+    /// System picker for one or more folders (the tabs of the files sheet). Returns absolute paths, or null when
+    /// cancelled. The COM apartment must be the one of a window's thread: call it from the thread that owns the sheet.
+    /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "COM class activation: the runtime calls CoCreateInstance, no constructor metadata is involved.")]
+    public static List<string>? PickFolders(nint parentWindow, string title)
+    {
+        var dialog = (IFileOpenDialog)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"))!)!;
+        try
+        {
+            dialog.GetOptions(out uint options);
+            dialog.SetOptions(options | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT);
+            dialog.SetTitle(title);
+            if (dialog.Show(parentWindow) != 0) return null;
+            dialog.GetResults(out nint raw);
+            if (raw == 0) return null;
+            var array = (IShellItemArray)Marshal.GetObjectForIUnknown(raw);
+            var paths = new List<string>();
+            try
+            {
+                array.GetCount(out uint count);
+                for (uint i = 0; i < count; i++)
+                {
+                    array.GetItemAt(i, out IShellItem item);
+                    try
+                    {
+                        if (item.GetDisplayName(Win32.SIGDN_FILESYSPATH, out string path) == 0 && path.Length > 0) paths.Add(path);
+                    }
+                    finally { Marshal.ReleaseComObject(item); }
+                }
+            }
+            finally { Marshal.ReleaseComObject(array); }
+            return paths.Count > 0 ? paths : null;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"folder dialog failed: {ex.Message}");
             return null;
         }
         finally { Marshal.ReleaseComObject(dialog); }

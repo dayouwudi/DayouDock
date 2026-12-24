@@ -21,14 +21,22 @@ internal static class Diagnostics
         return RequestPicture(hwnd, Path.GetFullPath(prefix)) ? 0 : Fail("the running DayouDock did not answer.");
     }
 
+    /// <summary>Asks the files sheet for a picture of its surface; blocks until it has. Never throws.</summary>
+    public static int FilesSnapshot(string prefix)
+    {
+        nint hwnd = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Files");
+        if (hwnd == 0) return Fail("The files sheet is not showing.");
+        return RequestPicture(hwnd, Path.GetFullPath(prefix), 7) ? 0 : Fail("the files sheet did not answer.");
+    }
+
     /// <summary>Asks a DayouDock window to save a picture of its surface; blocks until it has. Never throws.</summary>
-    private static bool RequestPicture(nint hwnd, string prefix)
+    private static bool RequestPicture(nint hwnd, string prefix, nint kind = 1)
     {
         nint text = 0;
         try
         {
             text = Marshal.StringToHGlobalUni(prefix);
-            var data = new COPYDATASTRUCT { dwData = 1, cbData = (prefix.Length + 1) * 2, lpData = text };
+            var data = new COPYDATASTRUCT { dwData = kind, cbData = (prefix.Length + 1) * 2, lpData = text };
             return Win32.SendMessageTimeoutW(hwnd, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 15000, out _) != 0;
         }
         catch (Exception ex)
@@ -49,7 +57,9 @@ internal static class Diagnostics
     /// The same mouse actions go to the sheet instead when their verb starts with "p" (pmove, pdown, pup, prclick, pleave),
     /// plus pwheel:delta, and to our own desktop when it starts with "d" (dclick, drclick; screen coordinates).
     /// ptype:sap (what the adding sheet's search field says)  pletter:Q (a letter of its index to go to).
-    /// Coordinates are window pixels unless said otherwise.
+    /// files (open the files sheet)  fsnap:prefix (a picture of it)  fkey:down|up|enter|esc (a key of its list)
+    /// ftype:sap (what its search field says); the mouse actions go to it when their verb starts with "f" (fmove, fdown,
+    /// fup, frclick, fleave, fwheel:delta). Coordinates are window pixels unless said otherwise.
     /// </summary>
     public static int Poke(string[] actions)
     {
@@ -83,6 +93,23 @@ internal static class Diagnostics
             if (verb == "picker") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, 0, 0); continue; }
             if (verb == "more") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.More, 0); continue; }
             if (verb == "running") { Win32.PostMessageW(hwnd, WM_APP.ShowPicker, (nint)SheetMode.Running, 0); continue; }
+            if (verb == "files") { Win32.PostMessageW(hwnd, WM_APP.ShowFiles, 0, 0); continue; }
+            if (verb is "fsnap" or "fkey" or "ftype")
+            {
+                // Addressed to the files sheet (which must be up): a picture of it ("fsnap:prefix"), a key of its list as if
+                // pressed ("fkey:down", "fkey:enter", "fkey:esc") or what its search field is to say ("ftype:sap").
+                nint files = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Files");
+                if (files == 0) return Fail("the files sheet is not up.");
+                if (verb == "fsnap") { if (!RequestPicture(files, Path.GetFullPath(argument), 7)) return Fail("the files sheet did not answer."); continue; }
+                nint text = Marshal.StringToHGlobalUni(argument);
+                try
+                {
+                    var data = new COPYDATASTRUCT { dwData = verb == "fkey" ? 8 : 9, cbData = (argument.Length + 1) * 2, lpData = text };
+                    Win32.SendMessageTimeoutW(files, WM.COPYDATA, 0, ref data, Win32.SMTO_NORMAL, 5000, out _);
+                }
+                finally { Marshal.FreeHGlobal(text); }
+                continue;
+            }
             if (verb == "items")
             {
                 // Every icon on the dock and every application window, with the keys they went by, into the dock's log.
@@ -155,6 +182,19 @@ internal static class Diagnostics
                 nint sheet = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Picker");
                 if (sheet == 0) return Fail("the add-apps sheet is not open.");
                 PostMouse(sheet, verb[1..], x, y, lParam);
+                continue;
+            }
+            if (verb is "fmove" or "fdown" or "fup" or "frclick" or "fleave" or "fwheel")
+            {
+                // The same mouse action, addressed to the files sheet (which must be up).
+                nint files = Win32.FindWindowW(Win32.DockWindowClass, "DayouDock.Files");
+                if (files == 0) return Fail("the files sheet is not up.");
+                if (verb == "fwheel")
+                {
+                    short delta = short.TryParse(argument, out short d) ? d : (short)0;
+                    Win32.PostMessageW(files, WM.MOUSEWHEEL, 0, (nint)(ushort)delta << 16);
+                }
+                else PostMouse(files, verb[1..], x, y, lParam);
                 continue;
             }
             if (verb is "dclick" or "drclick")

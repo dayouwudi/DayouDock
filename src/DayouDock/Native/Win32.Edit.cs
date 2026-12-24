@@ -8,9 +8,58 @@ internal static partial class Win32
     public const int WS_CHILD = 0x40000000, WS_CLIPCHILDREN = 0x02000000;
     public const int MA_ACTIVATE = 1;
     public const int GWL_WNDPROC = -4;
-    public const int VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, VK_CONTROL = 0x11;
+    public const int VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, VK_CONTROL = 0x11, VK_UP = 0x26, VK_DOWN = 0x28;
     public const uint WM_CTLCOLOREDIT = 0x0133, WM_SETFONT = 0x0030, WM_CUT = 0x0300, WM_COPY = 0x0301, WM_PASTE = 0x0302, WM_UNDO = 0x0304;
     public const uint EM_SETSEL = 0x00B1, EM_SETMARGINS = 0x00D3, EN_CHANGE = 0x0300;
+    public const uint CF_UNICODETEXT = 13, GMEM_MOVEABLE = 0x0002;
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool OpenClipboard(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern nint SetClipboardData(uint format, nint memory);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    internal static extern nint GlobalAlloc(uint flags, nint bytes);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    internal static extern nint GlobalLock(nint memory);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    internal static extern bool GlobalUnlock(nint memory);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    internal static extern nint GlobalFree(nint memory);
+
+    /// <summary>
+    /// Puts text on the clipboard. The memory is handed over to the clipboard on success (it frees it); when that
+    /// fails it is freed here, so nothing leaks either way. False when another program holds the clipboard.
+    /// </summary>
+    internal static bool CopyText(string text)
+    {
+        byte[] bytes = System.Text.Encoding.Unicode.GetBytes(text + "\0");
+        nint memory = GlobalAlloc(GMEM_MOVEABLE, (nint)bytes.Length);
+        if (memory == 0) return false;
+        nint target = GlobalLock(memory);
+        if (target == 0) { GlobalFree(memory); return false; }
+        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, target, bytes.Length);
+        GlobalUnlock(memory);
+        if (!OpenClipboard(0)) { GlobalFree(memory); return false; }
+        try
+        {
+            EmptyClipboard();
+            if (SetClipboardData(CF_UNICODETEXT, memory) != 0) return true;
+            GlobalFree(memory);
+            return false;
+        }
+        finally { CloseClipboard(); }
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern nint CallWindowProcW(nint previous, nint hwnd, uint msg, nint wParam, nint lParam);

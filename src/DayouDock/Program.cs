@@ -18,6 +18,8 @@ internal static class Program
             return Spike.SpikeRunner.Run(args[1..]);
         if (args.Length > 1 && (args[0] == "--snapshot" || args[0] == "--psnapshot" || args[0] == "--esnapshot"))
             return Diagnostics.Snapshot(args[1], picker: args[0] == "--psnapshot", windowTitle: args[0] == "--esnapshot" ? "DayouDock.Edge" : "DayouDock");
+        if (args.Length > 1 && args[0] == "--fsnapshot")
+            return Diagnostics.FilesSnapshot(args[1]);
         if (args.Length > 1 && args[0] == "--poke")
             return Diagnostics.Poke(args[1..]);
         if (args.Length > 2 && args[0] == "--launch")
